@@ -11,13 +11,13 @@
       :root { color-scheme: dark; background: #030305; }
       * { box-sizing: border-box; }
       html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
-      canvas { display: block; width: 100%; height: 100%; }
+      canvas { display: block; width: 100%; height: 100%; touch-action: pinch-zoom; }
       #fallback { position: absolute; inset: 0; display: none; place-items: center; color: #b5aaa0; font: 14px/1.6 system-ui, sans-serif; padding: 32px; text-align: center; }
     </style>
     <script type="module" src="./scene.js"></script>
   </head>
   <body>
-    <canvas aria-label="A golden voxel star feeding a black hole's rotating accretion disk, with faint voxel galaxies and nebulae in the distance. An animated space backdrop." role="img"></canvas>
+    <canvas aria-label="A golden voxel star feeding a black hole's rotating accretion disk, with faint voxel galaxies and nebulae in the distance. Move your pointer or swipe to disturb the stream. Press Space to pause." role="img"></canvas>
     <noscript><div style="padding:32px;color:#b5aaa0;font:14px system-ui">Enable JavaScript to look into the void.</div></noscript>
     <div id="fallback" role="status">This window into the void needs a browser with WebGL 2 enabled.</div>
   </body>

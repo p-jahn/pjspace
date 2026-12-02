@@ -9,15 +9,41 @@ if (!gl) {
 }
 
 function start(gl) {
+  // Shared by rendering and simulation so hit tests follow the visible curtain.
+  const streamPath = `
+    vec3 streamPoint(vec3 parcel,float travel,float clock,out float u,out float merge,out float angle) {
+      u=(sqrt(1.+24.*travel)-1.)/4.;
+      float k=1.-u;
+      // Leave inside the photosphere; arrive tangent to clockwise disk flow.
+      vec3 a=vec3(-1.95,.97,.04), b=vec3(-.45,.52,.04);
+      vec3 c=vec3(2.45,-.864,.15), d=vec3(3.8,-.27,1.5);
+      vec3 path=k*k*k*a+3.*k*k*u*b+3.*k*u*u*c+u*u*u*d;
+      // Foreground bow has zero offset and slope at both joins.
+      path+=vec3(0.,1.14,2.775)*16.*u*u*k*k;
+      float width=.28+.26*sin(u*3.14159);
+      merge=smoothstep(.65,1.,u);
+      vec3 spread=vec3(sin(u*11.+parcel.z)*.018,
+        (parcel.y+sin(u*9.+parcel.z)*.16)*width,
+        (parcel.y*.45+sin(u*7.+parcel.z)*.12)*width);
+      spread.y=mix(spread.y,.16*spread.x+.28*spread.z+parcel.y*.025,merge);
+      float radius=length(vec2(path.x-5.3,path.z));
+      angle=atan(path.z,path.x-5.3);
+      float ripple=sin(angle*3.+radius*7.-clock*.12)*.035+sin(angle*7.-radius*11.+clock*.09)*.015;
+      return path+spread+vec3(0.,ripple*merge,0.);
+    }`;
   const vertex = `#version 300 es
     precision highp float;
     layout(location=0) in vec3 position;
     layout(location=1) in vec3 normal;
     layout(location=2) in vec4 data;
     layout(location=3) in vec4 tint;
+    layout(location=4) in vec4 positionPhase;
+    layout(location=5) in vec4 velocityMode;
+    layout(location=6) in vec4 recovery;
     uniform mat4 vp;
     uniform float time;
     uniform vec3 edgeColor;
+    uniform bool ejecta;
     out vec3 vNormal;
     out vec3 vColor;
     out vec3 vWorld;
@@ -31,6 +57,7 @@ function start(gl) {
     vec3 disk(vec3 p) {
       return vec3(p.x,p.y+.28*p.z+.16*p.x,p.z)+vec3(5.3,-.45,0.);
     }
+    ${streamPath}
     void main() {
       vec3 p=data.xyz;
       float size=data.w;
@@ -57,38 +84,26 @@ function start(gl) {
         p+=pull*.65*pow(facing,3.);
         p+=vec3(-4.7,1.8,0.);
       } else if(type<2.5) {
-        float travel=fract(p.x + time*.065);
-        // Slow the flow along the path so material builds up toward the disk.
-        float u=(sqrt(1.+24.*travel)-1.)/4.;
+        if(ejecta && velocityMode.w<.5) { gl_Position=vec4(2.,2.,2.,1.); return; }
+        float u, angle;
+        vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : positionPhase.w,time,u,merge,angle);
         // Heat belongs to each moving parcel; only its cooling follows the path.
         float parcelHeat=.18+.82*smoothstep(-.45,.55,sin(data.x*61.+data.z*1.7+sin(data.y*3.)));
         egress=(1.-smoothstep(.015,.30,u))*parcelHeat;
-        float k=1.-u;
-        // Start inside the tapered photosphere and leave along its pull axis.
-        vec3 a=vec3(-1.95,.97,.04);
-        vec3 b=vec3(-.45,.52,.04);
-        // The final control segment is tangent to clockwise disk flow.
-        vec3 c=vec3(2.45,-.864,.15);
-        vec3 d=vec3(3.8,-.27,1.5);
-        vec3 path=k*k*k*a+3.*k*k*u*b+3.*k*u*u*c+u*u*u*d;
-        // Bow toward the viewer, with zero offset and slope at both joins.
-        path+=vec3(0.,1.14,2.775)*16.*u*u*k*k;
-        float width=.28+.26*sin(u*3.14159);
-        merge=smoothstep(.65,1.,u);
         emission=mix(emission,edgeColor,merge);
         emission*=mix(.84+.16*sin(data.x*31.+p.z*2.),1.,merge);
-        // Overlapping filaments make a rippling sheet rather than separate wires.
-        vec3 spread=vec3(sin(u*11.+p.z)*.018,
-          (p.y+sin(u*9.+p.z)*.16)*width,
-          (p.y*.45+sin(u*7.+p.z)*.12)*width);
-        spread.y=mix(spread.y,.16*spread.x+.28*spread.z+p.y*.025,merge);
-        float radius=length(vec2(path.x-5.3,path.z));
-        float angle=atan(path.z,path.x-5.3);
-        float ripple=sin(angle*3.+radius*7.-time*.12)*.035+sin(angle*7.-radius*11.+time*.09)*.015;
-        path+=spread+vec3(0.,ripple*merge,0.);
         rotation=turn(angle*merge);
-        p=path;
+        p=ejecta ? positionPhase.xyz : path+(velocityMode.w<.5 ? positionPhase.xyz : vec3(0.));
+        if(ejecta) merge=0.;
+        else size*=recovery.x;
         size*=.8+.2*u;
+        if(ejecta && velocityMode.w>2.5) {
+          vec3 local=p-vec3(5.3,-.45,0.);
+          float radius=length(local.xz), heat=clamp(1.-(radius-.83)/1.4,0.,1.);
+          emission=vec3(1.65,.25+heat*1.05,.04+heat*.8)*.95;
+          merge=1.; egress=0.; rotation=turn(atan(local.z,local.x));
+          size*=1.-smoothstep(.65,1.,recovery.z);
+        }
       } else if(type>4.5 && type<5.5) {
         float a=p.y+time*.085;
         float upper=sin(a)>0. ? 1. : .79;
@@ -156,6 +171,119 @@ function start(gl) {
       shade=mix(shade,1.,vEgress);
       color=vec4(vColor*shade,1.);
     }`;
+  const simulationVertex = `#version 300 es
+    precision highp float;
+    layout(location=2) in vec4 data;
+    layout(location=4) in vec4 positionPhase;
+    layout(location=5) in vec4 velocityMode;
+    layout(location=6) in vec4 recovery;
+    uniform mat4 vp;
+    uniform float time;
+    uniform float dt;
+    uniform vec2 viewport;
+    uniform int strokeCount;
+    uniform vec4 strokes[16];
+    uniform vec3 strokeSpeeds[16];
+    out vec4 nextPositionPhase;
+    out vec4 nextVelocityMode;
+    out vec4 nextRecovery;
+    ${streamPath}
+    void main() {
+      float u, merge, angle;
+      // Modes: attached, returning to disk, returning to star, orbiting on disk.
+      float phase=positionPhase.w, mode=velocityMode.w;
+      vec4 wake=recovery;
+      vec3 base=streamPoint(data.xyz,phase,time-dt,u,merge,angle);
+      vec3 offset=positionPhase.xyz, velocity=velocityMode.xyz;
+      vec3 p=mode<.5 ? base+offset : offset;
+      vec3 rowX=vec3(vp[0][0],vp[1][0],vp[2][0]);
+      vec3 rowY=vec3(vp[0][1],vp[1][1],vp[2][1]);
+      vec3 right=normalize(rowX), up=normalize(rowY);
+      vec4 clip=vp*vec4(p,1.);
+      vec2 screen=(clip.xy/clip.w*vec2(.5,-.5)+.5)*viewport;
+      vec2 unitsPerPixel=2.*clip.w/(vec2(length(rowX),length(rowY))*viewport);
+      float brush=clamp(min(viewport.x,viewport.y)*.045,14.,40.);
+      for(int i=0;i<16;i++) {
+        if(i>=strokeCount || mode>2.5 || (mode<.5 && wake.x<.5)) break;
+        vec2 segment=strokes[i].zw-strokes[i].xy;
+        float along=clamp(dot(screen-strokes[i].xy,segment)/max(dot(segment,segment),.001),0.,1.);
+        float separation=length(screen-strokes[i].xy-segment*along)/brush;
+        float influence=1.-smoothstep(0.,1.,separation);
+        vec2 speed=strokeSpeeds[i].xy*unitsPerPixel;
+        vec3 kick=(right*speed.x-up*speed.y)*min(strokeSpeeds[i].z*8.,.5);
+        // Bound every kick as well as the resulting velocity, even for huge cursor jumps.
+        kick*=min(1.,4.5/max(length(kick),.001))*influence;
+        velocity+=kick;
+        float threshold=1.6+fract(data.x*17.+data.z*3.1)*1.2;
+        if(mode<.5 && length(velocity)>threshold) {
+          vec4 starClip=vp*vec4(-4.7,1.8,0.,1.);
+          vec2 starScreen=(starClip.xy/starClip.w*vec2(.5,-.5)+.5)*viewport;
+          float captureRadius=2.65*length(rowY)/starClip.w*viewport.y*.5*4./3.;
+          mode=length(screen-starScreen)<captureRadius ? 2. : 1.;
+          wake.x=0.; wake.y=phase;
+          vec3 nextBase=streamPoint(data.xyz,min(phase+dt*.065,.999999),time,u,merge,angle);
+          velocity+=(nextBase-base)/max(dt,.001);
+        }
+      }
+      if(mode<.5) {
+        // Small disturbances are elastic: the curtain closes behind the pointer.
+        velocity=(velocity-offset*30.*dt)*exp(-7.*dt);
+        offset+=velocity*dt;
+      } else if(mode>2.5) {
+        // Once caught, join the disk's clockwise differential rotation and dissolve into it.
+        vec2 local=p.xz-vec2(5.3,0.);
+        float radius=length(local);
+        float a=atan(local.y,local.x)-dt*(.065+.16/pow(radius,1.5));
+        local=vec2(cos(a),sin(a))*radius;
+        float ripple=sin(a*3.+radius*7.-time*.12)*.035+sin(a*7.-radius*11.+time*.09)*.015;
+        offset=vec3(local.x+5.3,-.45+.16*local.x+.28*local.y+ripple,local.y);
+        wake.z+=dt;
+        if(wake.z>=1.) { mode=0.; offset=vec3(0.); }
+      } else {
+        vec2 local=p.xz-vec2(5.3,0.);
+        float radius=length(local);
+        vec2 radial=normalize(local);
+        vec2 landing=radial*1.95;
+        vec3 target=mode>1.5 ? vec3(-4.7,1.8,0.) : vec3(5.3+landing.x,-.45+.16*landing.x+.28*landing.y,landing.y);
+        vec3 pull=target-p;
+        velocity+=normalize(pull)*6.*dt;
+        if(mode<1.5) velocity+=vec3(radial.y,.16*radial.y-.28*radial.x,-radial.x)*(1.-smoothstep(1.5,4.,radius))*1.8*dt;
+        velocity*=exp(-(.65+.32*length(velocity))*dt);
+        velocity*=min(1.,6./max(length(velocity),.001));
+        // Turn outward momentum back in before reaching the edge of the viewport.
+        vec2 ndc=clip.xy/clip.w;
+        vec2 edge=smoothstep(vec2(.78),vec2(.94),abs(ndc));
+        velocity-=(right*sign(ndc.x)*edge.x+up*sign(ndc.y)*edge.y)*12.*dt;
+        p+=velocity*dt;
+        clip=vp*vec4(p,1.);
+        ndc=clip.xy/clip.w;
+        // Test the bounds directly: tiny GPU rounding residuals are not edge hits.
+        if(abs(ndc.x)>.95) {
+          p-=right*(ndc.x-sign(ndc.x)*.95)*clip.w/length(rowX);
+          velocity-=right*dot(velocity,right);
+        }
+        if(abs(ndc.y)>.95) {
+          p-=up*(ndc.y-sign(ndc.y)*.95)*clip.w/length(rowY);
+          velocity-=up*dot(velocity,up);
+        }
+        offset=p;
+        local=p.xz-vec2(5.3,0.);
+        radius=length(local);
+        float plane=p.y-(-.45+.16*local.x+.28*local.y);
+        if(mode<1.5 && radius>1.1 && radius<2.23 && abs(plane)<.18) {
+          mode=3.; wake.z=0.; velocity=vec3(0.);
+        } else if(mode>1.5 && length(target-p)<2.5) {
+          mode=0.; offset=vec3(0.); velocity=vec3(0.);
+        }
+      }
+      // Keep the gap moving downstream. Replenish only when this slot wraps inside the star.
+      phase+=dt*.065;
+      if(phase>=1.) { phase=fract(phase); wake.x=1.; }
+      nextPositionPhase=vec4(offset,phase);
+      nextVelocityMode=vec4(velocity,mode);
+      nextRecovery=wake;
+      gl_Position=vec4(0.);
+    }`;
   const sphereVertex = `#version 300 es
     precision highp float;
     layout(location=0) in vec3 position;
@@ -216,7 +344,7 @@ function start(gl) {
       color=vec4(c*vignette,1.);
     }`;
 
-  function program(vs, fs) {
+  function program(vs, fs, feedback) {
     const shaders = [vs, fs].map((source, i) => {
       const shader = gl.createShader(i ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
       gl.shaderSource(shader, source);
@@ -226,6 +354,7 @@ function start(gl) {
     });
     const p = gl.createProgram();
     shaders.forEach(s => gl.attachShader(p, s));
+    if (feedback) gl.transformFeedbackVaryings(p, feedback, gl.INTERLEAVED_ATTRIBS);
     gl.linkProgram(p);
     if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
     shaders.forEach(s => gl.deleteShader(s));
@@ -233,19 +362,25 @@ function start(gl) {
   }
 
   const voxels = program(vertex, fragment);
+  const simulation = program(simulationVertex, `#version 300 es
+    precision mediump float;
+    out vec4 color;
+    void main(){color=vec4(0.);}`, ['nextPositionPhase', 'nextVelocityMode', 'nextRecovery']);
   const shadow = program(sphereVertex, sphereFragment);
   const blur = program(screenVertex, blurFragment);
   const composite = program(screenVertex, screenFragment);
   const loc = (p, name) => gl.getUniformLocation(p, name);
+  const simulationUniforms = Object.fromEntries(['vp', 'time', 'dt', 'viewport', 'strokeCount', 'strokes', 'strokeSpeeds'].map(name => [name, loc(simulation, name)]));
   const uniforms = { vp: loc(voxels, 'vp'), time: loc(voxels, 'time'), shadowVP: loc(shadow, 'vp'), eye: loc(shadow, 'eye'), direction: loc(blur, 'direction'), extractLight: loc(blur, 'extractLight'), star: loc(composite, 'star'), resolution: loc(composite, 'resolution') };
+  uniforms.ejecta = loc(voxels, 'ejecta');
   gl.useProgram(composite);
   gl.uniform1i(loc(composite, 'glow'), 1);
 
   // A seeded field keeps the composition stable across visits and resizes.
   let seed = 813;
   function random() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
-  const instances = [];
-  function voxel(x, y, z, size, r, g, b, type) { instances.push(x, y, z, size, r, g, b, type); }
+  const instances = [], stream = [];
+  function voxel(x, y, z, size, r, g, b, type) { (type === 2 ? stream : instances).push(x, y, z, size, r, g, b, type); }
 
   // Smooth spatial noise breaks up the emission without concentric stripes.
   function noise(x, y) {
@@ -371,15 +506,52 @@ function start(gl) {
     const b = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    return b;
   }
   const cubeVAO = gl.createVertexArray();
   gl.bindVertexArray(cubeVAO);
-  buffer(cube);
+  const cubeBuffer = buffer(cube);
   attribute(0, 3, 24, 0);
   attribute(1, 3, 24, 12);
   buffer(instances);
   attribute(2, 4, 32, 0, 1);
   attribute(3, 4, 32, 16, 1);
+
+  const streamBuffer = buffer(stream);
+  // Position/phase, velocity/mode, then curtain visibility/ejection phase/disk age/padding.
+  const initialState = new Float32Array(stream.length / 8 * 12);
+  for (let i = 0; i < stream.length / 8; i++) {
+    initialState[i * 12 + 3] = stream[i * 8];
+    initialState[i * 12 + 8] = 1;
+  }
+  const streamStates = [0, 1].map(() => {
+    const state = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, state);
+    gl.bufferData(gl.ARRAY_BUFFER, initialState, gl.DYNAMIC_COPY);
+    return state;
+  });
+  function streamVAO(state, instanced) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    if (instanced) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
+      attribute(0, 3, 24, 0);
+      attribute(1, 3, 24, 12);
+    }
+    const divisor = instanced ? 1 : 0;
+    gl.bindBuffer(gl.ARRAY_BUFFER, streamBuffer);
+    attribute(2, 4, 32, 0, divisor);
+    attribute(3, 4, 32, 16, divisor);
+    gl.bindBuffer(gl.ARRAY_BUFFER, state);
+    attribute(4, 4, 48, 0, divisor);
+    attribute(5, 4, 48, 16, divisor);
+    attribute(6, 4, 48, 32, divisor);
+    return vao;
+  }
+  const streamVAOs = streamStates.map(state => streamVAO(state, true));
+  const simulationVAOs = streamStates.map(state => streamVAO(state, false));
+  const feedback = gl.createTransformFeedback();
+  let streamState = 0;
 
   const sphere = [];
   function spherePoint(lat, lon) { return [Math.sin(lat) * Math.cos(lon), Math.cos(lat), Math.sin(lat) * Math.sin(lon)]; }
@@ -463,19 +635,47 @@ function start(gl) {
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
   let paused = false, elapsed = 0, previous = null, frame = null;
   const pointer = [0,0], smoothPointer = [0,0];
-  window.addEventListener('pointermove', event => {
+  const strokes = [], strokeData = new Float32Array(16 * 4), strokeSpeeds = new Float32Array(16 * 3);
+  let lastPointer = null;
+  function clearStrokes() { lastPointer = null; strokes.length = 0; }
+  function movePointer(event) {
+    if (event.pointerType === 'touch' && !event.isPrimary) return;
     pointer[0] = event.clientX / innerWidth - .5;
     pointer[1] = event.clientY / innerHeight - .5;
+    if (paused || motion.matches || document.hidden) { clearStrokes(); return; }
+    const sample = { x: event.clientX, y: event.clientY, time: event.timeStamp };
+    if (lastPointer) {
+      const dt = (sample.time - lastPointer.time) / 1000;
+      if (dt > 0 && dt < .2) {
+        if (strokes.length === 16) strokes.pop();
+        strokes.push({ from: lastPointer, to: sample, dt: Math.max(.008, dt) });
+      }
+    }
+    lastPointer = sample;
+  }
+  window.addEventListener('pointermove', movePointer);
+  canvas.addEventListener('pointerdown', event => {
+    if (event.pointerType === 'touch' && !event.isPrimary) return;
+    lastPointer = null;
+    movePointer(event);
   });
-  window.addEventListener('pointerout', event => { if (!event.relatedTarget) pointer.fill(0); });
+  window.addEventListener('pointerup', event => {
+    if (event.pointerType === 'touch' && event.isPrimary) { pointer.fill(0); lastPointer = null; }
+  });
+  // Preserve the final swept segment when a fast flick ends before the next frame.
+  window.addEventListener('pointerout', event => { if (!event.relatedTarget) { pointer.fill(0); lastPointer = null; } });
+  window.addEventListener('blur', clearStrokes);
+  window.addEventListener('pointercancel', clearStrokes);
+  window.addEventListener('resize', clearStrokes);
   window.addEventListener('keydown', event => {
     if (event.code === 'Space' && event.target === document.body) {
-      event.preventDefault(); paused = !paused; previous = null; requestFrame();
+      event.preventDefault(); paused = !paused; previous = null; clearStrokes(); requestFrame();
     }
   });
-  motion.addEventListener('change', () => { previous = null; requestFrame(); });
+  motion.addEventListener('change', () => { previous = null; clearStrokes(); requestFrame(); });
   document.addEventListener('visibilitychange', () => {
     previous = null;
+    clearStrokes();
     if (document.hidden) { cancelAnimationFrame(frame); frame = null; }
     else requestFrame();
   });
@@ -488,13 +688,41 @@ function start(gl) {
   function render(now) {
     frame = null;
     const animated = !paused && !motion.matches;
-    if (animated && previous !== null) elapsed += Math.min((now - previous) / 1000, .05);
+    const dt = animated && previous !== null ? Math.min((now - previous) / 1000, .05) : 0;
+    elapsed += dt;
     previous = now;
     for (let i = 0; i < 2; i++) smoothPointer[i] += ((animated ? pointer[i] : 0) - smoothPointer[i]) * .06;
     const aspect = canvas.width / canvas.height;
     const distance = Math.max(17.8, 24 / aspect);
     const eye = [-.1 + smoothPointer[0] * 2.4, .8 + distance * .38 + smoothPointer[1] * 1.6, .15 + distance * .925];
     const vp = viewProjection(eye, aspect);
+    if (dt > 0) {
+      for (let i = 0; i < strokes.length; i++) {
+        const { from, to, dt } = strokes[i];
+        strokeData.set([from.x, from.y, to.x, to.y], i * 4);
+        strokeSpeeds.set([(to.x - from.x) / dt, (to.y - from.y) / dt, dt], i * 3);
+      }
+      gl.useProgram(simulation);
+      gl.uniformMatrix4fv(simulationUniforms.vp, false, vp);
+      gl.uniform1f(simulationUniforms.time, elapsed);
+      gl.uniform1f(simulationUniforms.dt, dt);
+      gl.uniform2f(simulationUniforms.viewport, innerWidth, innerHeight);
+      gl.uniform1i(simulationUniforms.strokeCount, strokes.length);
+      gl.uniform4fv(simulationUniforms.strokes, strokeData);
+      gl.uniform3fv(simulationUniforms.strokeSpeeds, strokeSpeeds);
+      gl.bindVertexArray(simulationVAOs[streamState]);
+      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, feedback);
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, streamStates[1 - streamState]);
+      gl.enable(gl.RASTERIZER_DISCARD);
+      gl.beginTransformFeedback(gl.POINTS);
+      gl.drawArrays(gl.POINTS, 0, stream.length / 8);
+      gl.endTransformFeedback();
+      gl.disable(gl.RASTERIZER_DISCARD);
+      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+      streamState = 1 - streamState;
+      strokes.length = 0;
+    }
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.enable(gl.DEPTH_TEST);
@@ -508,8 +736,13 @@ function start(gl) {
     gl.useProgram(voxels);
     gl.uniformMatrix4fv(uniforms.vp, false, vp);
     gl.uniform1f(uniforms.time, elapsed);
+    gl.uniform1i(uniforms.ejecta, 0);
     gl.bindVertexArray(cubeVAO);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, instances.length / 8);
+    gl.bindVertexArray(streamVAOs[streamState]);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, stream.length / 8);
+    gl.uniform1i(uniforms.ejecta, 1);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, stream.length / 8);
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(screenVAO);
     // Separable, quarter-resolution bloom avoids noisy sampling halos.
