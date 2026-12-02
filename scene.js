@@ -633,16 +633,35 @@ function start(gl) {
   }
 
   const motion = matchMedia('(prefers-reduced-motion: reduce)');
-  let paused = false, elapsed = 0, previous = null, frame = null;
+  const staticBackground = document.querySelector('#static-background');
+  let backgroundPreference = null;
+  try {
+    const saved = localStorage.getItem('static-background');
+    if (saved === 'true' || saved === 'false') backgroundPreference = saved === 'true';
+  } catch { /* Storage may be blocked; the control still works for this visit. */ }
+  staticBackground.checked = backgroundPreference ?? motion.matches;
+  let paused = staticBackground.checked, elapsed = 0, previous = null, frame = null;
   const pointer = [0,0], smoothPointer = [0,0];
   const strokes = [], strokeData = new Float32Array(16 * 4), strokeSpeeds = new Float32Array(16 * 3);
   let lastPointer = null;
   function clearStrokes() { lastPointer = null; strokes.length = 0; }
+  function updateMotion(savePreference = false) {
+    paused = staticBackground.checked;
+    if (savePreference) {
+      backgroundPreference = paused;
+      try { localStorage.setItem('static-background', String(paused)); } catch { /* Keep the in-memory preference. */ }
+    }
+    previous = null;
+    clearStrokes();
+    if (paused) { cancelAnimationFrame(frame); frame = null; }
+    else requestFrame();
+  }
+  staticBackground.addEventListener('change', () => updateMotion(true));
   function movePointer(event) {
     if (event.pointerType === 'touch' && !event.isPrimary) return;
+    if (paused || document.hidden || event.target !== canvas) { clearStrokes(); return; }
     pointer[0] = event.clientX / innerWidth - .5;
     pointer[1] = event.clientY / innerHeight - .5;
-    if (paused || motion.matches || document.hidden) { clearStrokes(); return; }
     const sample = { x: event.clientX, y: event.clientY, time: event.timeStamp };
     if (lastPointer) {
       const dt = (sample.time - lastPointer.time) / 1000;
@@ -669,10 +688,13 @@ function start(gl) {
   window.addEventListener('resize', clearStrokes);
   window.addEventListener('keydown', event => {
     if (event.code === 'Space' && event.target === document.body) {
-      event.preventDefault(); paused = !paused; previous = null; clearStrokes(); requestFrame();
+      event.preventDefault(); staticBackground.checked = !staticBackground.checked; updateMotion(true);
     }
   });
-  motion.addEventListener('change', () => { previous = null; clearStrokes(); requestFrame(); });
+  motion.addEventListener('change', () => {
+    if (backgroundPreference !== null) return;
+    staticBackground.checked = motion.matches; updateMotion();
+  });
   document.addEventListener('visibilitychange', () => {
     previous = null;
     clearStrokes();
@@ -687,11 +709,11 @@ function start(gl) {
   function requestFrame() { if (frame === null && !document.hidden) frame = requestAnimationFrame(render); }
   function render(now) {
     frame = null;
-    const animated = !paused && !motion.matches;
+    const animated = !paused;
     const dt = animated && previous !== null ? Math.min((now - previous) / 1000, .05) : 0;
     elapsed += dt;
     previous = now;
-    for (let i = 0; i < 2; i++) smoothPointer[i] += ((animated ? pointer[i] : 0) - smoothPointer[i]) * .06;
+    if (animated) for (let i = 0; i < 2; i++) smoothPointer[i] += (pointer[i] - smoothPointer[i]) * .06;
     const aspect = canvas.width / canvas.height;
     const distance = Math.max(17.8, 24 / aspect);
     const eye = [-.1 + smoothPointer[0] * 2.4, .8 + distance * .38 + smoothPointer[1] * 1.6, .15 + distance * .925];
