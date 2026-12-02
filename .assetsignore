@@ -1,0 +1,4 @@
+# Publish only the website; new files must be explicitly allowed here.
+*
+!index.html
+!scene.js

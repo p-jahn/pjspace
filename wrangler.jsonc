@@ -1,0 +1,21 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pjspace",
+  "compatibility_date": "2026-12-02",
+  "workers_dev": true,
+  "assets": {
+    "directory": "."
+  },
+  "routes": [
+    {
+      "pattern": "p-jahn.com",
+      "custom_domain": true,
+      "zone_id": "1de52d4a722868a026bbc76e69caae23"
+    },
+    {
+      "pattern": "www.p-jahn.com",
+      "custom_domain": true,
+      "zone_id": "1de52d4a722868a026bbc76e69caae23"
+    }
+  ]
+}
