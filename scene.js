@@ -18,9 +18,12 @@ function start(gl) {
       vec3 a=vec3(-1.95,.97,.04), b=vec3(-.45,.52,.04);
       vec3 c=vec3(2.45,-.864,.15), d=vec3(3.8,-.27,1.5);
       vec3 path=k*k*k*a+3.*k*k*u*b+3.*k*u*u*c+u*u*u*d;
+      // Bury a broad launch region in the star, blending into the existing path.
+      float launch=1.-smoothstep(0.,.24,u);
+      path+=vec3(-.65,.195,0.)*launch;
       // Foreground bow has zero offset and slope at both joins.
       path+=vec3(0.,1.14,2.775)*16.*u*u*k*k;
-      float width=.28+.26*sin(u*3.14159);
+      float width=.28+.26*sin(u*3.14159)+.55*launch;
       merge=smoothstep(.65,1.,u);
       vec3 spread=vec3(sin(u*11.+parcel.z)*.018,
         (parcel.y+sin(u*9.+parcel.z)*.16)*width,
@@ -30,6 +33,26 @@ function start(gl) {
       angle=atan(path.z,path.x-5.3);
       float ripple=sin(angle*3.+radius*7.-clock*.12)*.035+sin(angle*7.-radius*11.+clock*.09)*.015;
       return path+spread+vec3(0.,ripple*merge,0.);
+    }`;
+  // Both the photosphere and its drifting grains follow the same tidal surface.
+  const stellarSurface = `
+    vec3 stellarPoint(vec3 p) {
+      vec3 pull=normalize(vec3(1.,-.30,0.));
+      vec3 direction=normalize(p);
+      float facing=max(dot(direction,pull),0.);
+      vec3 across=p-pull*dot(p,pull);
+      // Keep a shallow tidal bulge; loose grains, not solid voxels, form the neck.
+      p-=across*.12*pow(facing,4.);
+      p+=pull*.10*pow(facing,3.);
+      if(facing>.42) {
+        // Broad, uneven folds strain toward the release area, not into a pointed neck.
+        float strain=smoothstep(.42,.86,facing)*(1.-smoothstep(.96,1.,facing));
+        float fold=sin(across.y*2.8+across.z*1.9+.65*sin(across.z*2.3-time*.12)+time*.10);
+        float relief=strain*mix(.5,1.,smoothstep(-1.2,.7,across.y));
+        p+=direction*fold*.16*relief;
+        p+=(pull*(.08+.05*fold)-across*.035)*relief;
+      }
+      return p+vec3(-4.7,1.8,0.);
     }`;
   // A constant type lets the compiler remove other voxel families' animation and lighting.
   const vertex = (type, detached = false) => `#version 300 es
@@ -55,6 +78,7 @@ function start(gl) {
       return vec3(p.x,p.y+.28*p.z+.16*p.x,p.z)+vec3(5.3,-.45,0.);
     }
     ${streamPath}
+    ${stellarSurface}
     void main() {
       vec3 p=data.xyz;
       float size=data.w;
@@ -74,12 +98,10 @@ function start(gl) {
         p=rotation*p;
         vec3 pull=normalize(vec3(1.,-.30,0.));
         float facing=max(dot(normalize(p),pull),0.);
-        egress=smoothstep(.75,.995,facing);
-        vec3 across=p-pull*dot(p,pull);
-        // Draw the whole facing hemisphere into a tapered neck, not a bump.
-        p-=across*.65*pow(facing,4.);
-        p+=pull*.65*pow(facing,3.);
-        p+=vec3(-4.7,1.8,0.);
+        egress=smoothstep(.75,.995,facing)*.35;
+        // Open the facing cap into uneven grains rather than a hard, solid rim.
+        size*=mix(1.,.18+.35*fract(tint.r*17.),smoothstep(.78,.995,facing));
+        p=stellarPoint(p);
       } else if(type<2.5) {
         if((ejecta && velocityMode.w<.5) || (!ejecta && recovery.x<=0.)) {
           gl_Position=vec4(2.,2.,2.,1.); return;
@@ -100,7 +122,7 @@ function start(gl) {
           vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : positionPhase.w,time,u,merge,angle);
           // Heat belongs to each moving parcel; only its cooling follows the path.
           float parcelHeat=.18+.82*smoothstep(-.45,.55,sin(data.x*61.+data.z*1.7+sin(data.y*3.)));
-          egress=(1.-smoothstep(.015,.30,u))*parcelHeat;
+          egress=(1.-smoothstep(.015,.30,u))*parcelHeat*.55;
           emission=mix(emission,edgeColor,merge);
           emission*=mix(.84+.16*sin(data.x*31.+p.z*2.),1.,merge);
           rotation=turn(angle*merge);
@@ -109,6 +131,28 @@ function start(gl) {
           else size*=recovery.x;
           size*=.8+.2*u;
         }
+      } else if(type<3.5) {
+        // Independent phases and broad origins avoid persistent lanes or emission rings.
+        float travel=fract(data.x+time*positionPhase.x);
+        float gather=pow(travel,1.65);
+        float theta=mix(positionPhase.y,.06,gather);
+        float azimuth=data.y+.14*sin(travel*5.+data.z)+.06*sin(travel*11.+data.y*3.);
+        vec3 pull=normalize(vec3(1.,-.30,0.));
+        vec3 tangent=vec3(-pull.y,pull.x,0.);
+        vec3 radial=tangent*cos(azimuth)+vec3(0.,0.,sin(azimuth));
+        vec3 direction=pull*cos(theta)+radial*sin(theta);
+        float lift=smoothstep(.25,.85,travel);
+        p=stellarPoint(direction*(2.65+positionPhase.z+lift*.055));
+        // Stagger release and keep the destination moving downstream: a fixed
+        // throat makes grains slow down and pile up into a bright triangular tip.
+        float release=clamp((travel-(.44+.14*sin(data.z)))/(.56-.14*sin(data.z)),0.,1.);
+        float u, streamMerge, angle;
+        vec3 throat=streamPoint(vec3(data.x,sin(data.z)*.7,data.y),.015+release*.22,time,u,streamMerge,angle);
+        p=mix(p,throat,smoothstep(0.,1.,release));
+        size*=smoothstep(0.,.24,travel)*(1.-smoothstep(.82,1.,travel));
+        size*=1.-release*.35;
+        emission*=.85+.22*lift;
+        egress=smoothstep(.65,1.,travel)*.15;
       } else if(type>4.5 && type<5.5) {
         float a=p.y+time*.085;
         float upper=sin(a)>0. ? 1. : .79;
@@ -155,7 +199,7 @@ function start(gl) {
       float shade=.25+diffuse*.55+top*.38;
       if(type>.5 && type<1.5) shade=.48+top*.65;
       // Plasma emits its own light; retain cube relief without stellar diffuse light.
-      if(type>1.5 && type<2.5) shade=.9+top*.18;
+      if(type>1.5 && type<3.5) shade=.9+top*.18;
       float diskShade=.72+diffuse*.35+top*.24;
       if(type<.5) shade=diskShade;
       if(type>3.5) shade=1.;
@@ -370,6 +414,7 @@ function start(gl) {
     return { program: p, ...Object.fromEntries(['vp', 'time', 'eye', 'edgeColor'].map(name => [name, loc(p, name)])) };
   }
   const diskVoxels = voxelProgram(0), starVoxels = voxelProgram(1), voxels = voxelProgram(2);
+  const surfaceVoxels = voxelProgram(3);
   const lensedVoxels = voxelProgram(5), backdrop = voxelProgram(6), ejectaVoxels = voxelProgram(2, true);
   const simulation = program(simulationVertex, `#version 300 es
     precision mediump float;
@@ -425,7 +470,7 @@ function start(gl) {
     gl.uniform3fv(shader.edgeColor, diskColor(1 - (mergeRadius - .83) / 1.4, (.55 + mergeCloud * .85) * .925));
   }
 
-  // The donor star dwarfs the hole, with a fixed tidal bulge at the nozzle.
+  // The donor star dwarfs the hole, with a shallow tidal bulge beneath the funnel.
   const step = .132;
   for (let x = -20; x <= 20; x++) for (let y = -20; y <= 20; y++) for (let z = -20; z <= 20; z++) {
     const distance = Math.hypot(x, y, z);
@@ -500,6 +545,18 @@ function start(gl) {
   }
 
   const lensedCount = instances.length / 8 - diskCount - starCount;
+  // Static seeds only; surface advection runs in its specialized vertex shader.
+  // Generate after the existing scene so its seeded composition stays unchanged.
+  const surface = [], surfaceMotion = [];
+  for (let i = 0; i < 3600; i++) {
+    const phase = random(), azimuth = random() * Math.PI * 2;
+    const origin = .55 + random() * 1.35;
+    const patch = noise(azimuth * 1.7, origin * 3.1);
+    const heat = random();
+    surface.push(phase, azimuth, random() * Math.PI * 2, .025 + random() * .035,
+      1.1 + heat * .35, .38 + heat * .23, .035 + heat * .08, 3);
+    surfaceMotion.push(1 / (10 + random() * 9), origin, .015 + patch * .055, 0);
+  }
   const cube = [], cubeIndices = [];
   const faces = [
     [[1,0,0], [[1,-1,-1],[1,1,-1],[1,1,1],[1,-1,1]]],
@@ -544,6 +601,9 @@ function start(gl) {
   const starVAO = voxelVAO(instanceBuffer, diskCount);
   const lensedVAO = voxelVAO(instanceBuffer, diskCount + starCount);
   const backgroundVAO = voxelVAO(buffer(background));
+  const surfaceVAO = voxelVAO(buffer(surface));
+  buffer(surfaceMotion);
+  attribute(4, 4, 16, 0, 1);
 
   const streamBuffer = buffer(stream);
   // Position/phase, velocity/mode, then curtain visibility/ejection phase/disk age/padding.
@@ -841,6 +901,7 @@ function start(gl) {
     gl.disable(gl.CULL_FACE);
     drawVoxels(diskVoxels, diskVAO, diskCount, vp, eye);
     drawVoxels(starVoxels, starVAO, starCount, vp, eye);
+    drawVoxels(surfaceVoxels, surfaceVAO, surface.length / 8, vp, eye);
     drawVoxels(lensedVoxels, lensedVAO, lensedCount, vp, eye);
     drawVoxels(voxels, streamVAOs[streamState], stream.length / 8, vp, eye);
     // Before any stroke every ejecta instance is rejected; do not submit the draw at all.
