@@ -31,7 +31,8 @@ function start(gl) {
       float ripple=sin(angle*3.+radius*7.-clock*.12)*.035+sin(angle*7.-radius*11.+clock*.09)*.015;
       return path+spread+vec3(0.,ripple*merge,0.);
     }`;
-  const vertex = `#version 300 es
+  // A constant type lets the compiler remove other voxel families' animation and lighting.
+  const vertex = (type, detached = false) => `#version 300 es
     precision highp float;
     layout(location=0) in vec3 position;
     layout(location=1) in vec3 normal;
@@ -42,14 +43,10 @@ function start(gl) {
     layout(location=6) in vec4 recovery;
     uniform mat4 vp;
     uniform float time;
+    uniform vec3 eye;
     uniform vec3 edgeColor;
-    uniform bool ejecta;
-    out vec3 vNormal;
+    const bool ejecta=${detached};
     out vec3 vColor;
-    out vec3 vWorld;
-    out float vType;
-    out float vMerge;
-    out float vEgress;
     mat3 turn(float a) {
       float c=cos(a), s=sin(a);
       return mat3(c,0.,-s, 0.,1.,0., s,0.,c);
@@ -61,7 +58,7 @@ function start(gl) {
     void main() {
       vec3 p=data.xyz;
       float size=data.w;
-      float type=tint.w;
+      const float type=${type}.;
       float merge=0.;
       float egress=0.;
       vec3 emission=tint.rgb;
@@ -84,25 +81,33 @@ function start(gl) {
         p+=pull*.65*pow(facing,3.);
         p+=vec3(-4.7,1.8,0.);
       } else if(type<2.5) {
-        if(ejecta && velocityMode.w<.5) { gl_Position=vec4(2.,2.,2.,1.); return; }
-        float u, angle;
-        vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : positionPhase.w,time,u,merge,angle);
-        // Heat belongs to each moving parcel; only its cooling follows the path.
-        float parcelHeat=.18+.82*smoothstep(-.45,.55,sin(data.x*61.+data.z*1.7+sin(data.y*3.)));
-        egress=(1.-smoothstep(.015,.30,u))*parcelHeat;
-        emission=mix(emission,edgeColor,merge);
-        emission*=mix(.84+.16*sin(data.x*31.+p.z*2.),1.,merge);
-        rotation=turn(angle*merge);
-        p=ejecta ? positionPhase.xyz : path+(velocityMode.w<.5 ? positionPhase.xyz : vec3(0.));
-        if(ejecta) merge=0.;
-        else size*=recovery.x;
-        size*=.8+.2*u;
+        if((ejecta && velocityMode.w<.5) || (!ejecta && recovery.x<=0.)) {
+          gl_Position=vec4(2.,2.,2.,1.); return;
+        }
         if(ejecta && velocityMode.w>2.5) {
+          // Disk-orbiting ejecta no longer use the stream path or its heating.
+          p=positionPhase.xyz;
+          float u=(sqrt(1.+24.*recovery.y)-1.)/4.;
+          size*=.8+.2*u;
           vec3 local=p-vec3(5.3,-.45,0.);
           float radius=length(local.xz), heat=clamp(1.-(radius-.83)/1.4,0.,1.);
           emission=vec3(1.65,.25+heat*1.05,.04+heat*.8)*.95;
           merge=1.; egress=0.; rotation=turn(atan(local.z,local.x));
           size*=1.-smoothstep(.65,1.,recovery.z);
+        } else {
+          float u, angle;
+          // In the detached program the unused return value (spread/ripple) is eliminated.
+          vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : positionPhase.w,time,u,merge,angle);
+          // Heat belongs to each moving parcel; only its cooling follows the path.
+          float parcelHeat=.18+.82*smoothstep(-.45,.55,sin(data.x*61.+data.z*1.7+sin(data.y*3.)));
+          egress=(1.-smoothstep(.015,.30,u))*parcelHeat;
+          emission=mix(emission,edgeColor,merge);
+          emission*=mix(.84+.16*sin(data.x*31.+p.z*2.),1.,merge);
+          rotation=turn(angle*merge);
+          p=ejecta ? positionPhase.xyz : path+(velocityMode.w<.5 ? positionPhase.xyz : vec3(0.));
+          if(ejecta) merge=0.;
+          else size*=recovery.x;
+          size*=.8+.2*u;
         }
       } else if(type>4.5 && type<5.5) {
         float a=p.y+time*.085;
@@ -137,40 +142,34 @@ function start(gl) {
         float mottling=sin(q.x+sin(q.z*1.3))*sin(q.y+sin(q.x*.7));
         egress*=.12+.88*smoothstep(-.45,.55,mottling);
       }
-      vWorld=p+rotation*position*size;
-      vNormal=rotation*normal;
+      // Mirror three indexed faces into the octant facing the eye; never submit the other half.
+      vec3 localEye=transpose(rotation)*(eye-p);
+      vec3 sides=step(vec3(0.),localEye)*2.-1.;
+      vec3 vWorld=p+rotation*(position*sides)*size;
+      vec3 vNormal=rotation*(normal*sides);
       // The nozzle and freshly stripped plasma share a white-gold heat bloom.
       vColor=emission+vec3(1.4,1.3,.65)*egress;
-      vType=type;
-      vMerge=merge;
-      vEgress=egress;
-      gl_Position=vp*vec4(vWorld,1.);
-    }`;
-  const fragment = `#version 300 es
-    precision highp float;
-    in vec3 vNormal;
-    in vec3 vColor;
-    in vec3 vWorld;
-    in float vType;
-    in float vMerge;
-    in float vEgress;
-    out vec4 color;
-    void main() {
       vec3 light=normalize(vec3(-4.7,1.8,0.)-vWorld);
       float diffuse=max(dot(vNormal,light),0.);
       float top=max(dot(vNormal,normalize(vec3(-.4,1.,.5))),0.);
       float shade=.25+diffuse*.55+top*.38;
-      if(vType>.5 && vType<1.5) shade=.48+top*.65;
+      if(type>.5 && type<1.5) shade=.48+top*.65;
       // Plasma emits its own light; retain cube relief without stellar diffuse light.
-      if(vType>1.5 && vType<2.5) shade=.9+top*.18;
+      if(type>1.5 && type<2.5) shade=.9+top*.18;
       float diskShade=.72+diffuse*.35+top*.24;
-      if(vType<.5) shade=diskShade;
-      if(vType>3.5) shade=1.;
-      if(vType>5.5) shade=.55+top*.45;
-      shade=mix(shade,diskShade,vMerge);
-      shade=mix(shade,1.,vEgress);
-      color=vec4(vColor*shade,1.);
+      if(type<.5) shade=diskShade;
+      if(type>3.5) shade=1.;
+      if(type>5.5) shade=tint.w>5.5 ? .55+top*.45 : 1.;
+      shade=mix(shade,diskShade,merge);
+      shade=mix(shade,1.,egress);
+      vColor*=shade;
+      gl_Position=vp*vec4(vWorld,1.);
     }`;
+  const fragment = `#version 300 es
+    precision highp float;
+    in vec3 vColor;
+    out vec4 color;
+    void main(){color=vec4(vColor,1.);}`;
   const simulationVertex = `#version 300 es
     precision highp float;
     layout(location=2) in vec4 data;
@@ -304,24 +303,27 @@ function start(gl) {
     precision highp float;
     out vec2 uv;
     void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
-  const blurFragment = `#version 300 es
+  const blurWeights = Array.from({ length: 19 }, (_, i) => Math.exp(-((i - 9) ** 2) / 24));
+  const blurWeightSum = blurWeights.reduce((sum, weight) => sum + weight, 0);
+  const blurFragment = extract => `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D image;
     uniform vec2 direction;
-    uniform bool extractLight;
     out vec4 color;
+    vec3 sampleLight(vec2 p) {
+      vec3 c=texture(image,p).rgb;
+      ${extract ? 'c*=smoothstep(.25,.85,max(c.r,max(c.g,c.b)));' : ''}
+      return c;
+    }
     void main(){
-      vec3 total=vec3(0.);
-      float weights=0.;
-      for(int i=-9;i<=9;i++){
-        float weight=exp(-float(i*i)/24.);
-        vec3 c=texture(image,uv+direction*float(i)).rgb;
-        if(extractLight)c*=smoothstep(.25,.85,max(c.r,max(c.g,c.b)));
-        total+=c*weight;
-        weights+=weight;
+      const float weights[10]=float[10](${blurWeights.slice(9).map(w => (w / blurWeightSum).toFixed(10)).join(',')});
+      vec3 total=sampleLight(uv)*weights[0];
+      for(int i=1;i<=9;i++){
+        vec2 offset=direction*float(i);
+        total+=(sampleLight(uv+offset)+sampleLight(uv-offset))*weights[i];
       }
-      color=vec4(total/weights,1.);
+      color=vec4(total,1.);
     }`;
   const screenFragment = `#version 300 es
     precision highp float;
@@ -332,15 +334,16 @@ function start(gl) {
     uniform vec2 resolution;
     out vec4 color;
     void main(){
-      vec3 base=texture(image,uv).rgb;
+      vec4 base=texture(image,uv);
       vec3 bloom=texture(glow,uv).rgb*.9;
-      vec3 c=base+bloom*mix(.045,1.,texture(image,uv).a);
+      vec3 c=base.rgb+bloom*mix(.045,1.,base.a);
       float r=length((uv-star.xy)*resolution)/star.z;
       float atmosphere=smoothstep(.96,1.04,r)*(.38*exp(-max(r-1.,0.)*7.)+.10*exp(-max(r-1.,0.)*2.8));
       c+=vec3(1.,.29,.035)*atmosphere;
       c=vec3(1.)-exp(-c*1.32);
       c=pow(c,vec3(.88));
-      float vignette=1.-.23*pow(length((uv-.5)*1.2),2.);
+      vec2 vd=(uv-.5)*1.2;
+      float vignette=1.-.23*dot(vd,vd);
       color=vec4(c*vignette,1.);
     }`;
 
@@ -361,26 +364,32 @@ function start(gl) {
     return p;
   }
 
-  const voxels = program(vertex, fragment);
+  const loc = (p, name) => gl.getUniformLocation(p, name);
+  function voxelProgram(type, detached = false) {
+    const p = program(vertex(type, detached), fragment);
+    return { program: p, ...Object.fromEntries(['vp', 'time', 'eye', 'edgeColor'].map(name => [name, loc(p, name)])) };
+  }
+  const diskVoxels = voxelProgram(0), starVoxels = voxelProgram(1), voxels = voxelProgram(2);
+  const lensedVoxels = voxelProgram(5), backdrop = voxelProgram(6), ejectaVoxels = voxelProgram(2, true);
   const simulation = program(simulationVertex, `#version 300 es
     precision mediump float;
     out vec4 color;
     void main(){color=vec4(0.);}`, ['nextPositionPhase', 'nextVelocityMode', 'nextRecovery']);
   const shadow = program(sphereVertex, sphereFragment);
-  const blur = program(screenVertex, blurFragment);
+  const blur = [true, false].map(extract => program(screenVertex, blurFragment(extract)));
   const composite = program(screenVertex, screenFragment);
-  const loc = (p, name) => gl.getUniformLocation(p, name);
   const simulationUniforms = Object.fromEntries(['vp', 'time', 'dt', 'viewport', 'strokeCount', 'strokes', 'strokeSpeeds'].map(name => [name, loc(simulation, name)]));
-  const uniforms = { vp: loc(voxels, 'vp'), time: loc(voxels, 'time'), shadowVP: loc(shadow, 'vp'), eye: loc(shadow, 'eye'), direction: loc(blur, 'direction'), extractLight: loc(blur, 'extractLight'), star: loc(composite, 'star'), resolution: loc(composite, 'resolution') };
-  uniforms.ejecta = loc(voxels, 'ejecta');
+  const uniforms = { shadowVP: loc(shadow, 'vp'), eye: loc(shadow, 'eye'), direction: blur.map(p => loc(p, 'direction')), star: loc(composite, 'star'), resolution: loc(composite, 'resolution') };
   gl.useProgram(composite);
   gl.uniform1i(loc(composite, 'glow'), 1);
 
   // A seeded field keeps the composition stable across visits and resizes.
   let seed = 813;
   function random() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
-  const instances = [], stream = [];
-  function voxel(x, y, z, size, r, g, b, type) { (type === 2 ? stream : instances).push(x, y, z, size, r, g, b, type); }
+  const instances = [], stream = [], background = [];
+  function voxel(x, y, z, size, r, g, b, type) {
+    (type === 2 ? stream : type === 4 || type === 6 ? background : instances).push(x, y, z, size, r, g, b, type);
+  }
 
   // Smooth spatial noise breaks up the emission without concentric stripes.
   function noise(x, y) {
@@ -407,11 +416,14 @@ function start(gl) {
     const intensity = (.55 + cloud * .85) * (.75 + random() * .35);
     voxel(radius, angle, height, size, ...diskColor(heat, intensity), 0);
   }
+  const diskCount = instances.length / 8;
   // Match the mean emission of the disk at the overlapping stream endpoint.
   const mergeRadius = Math.hypot(-1.5, 1.5);
   const mergeCloud = noise(-1.5 * 3 + mergeRadius * 2, 1.5 * 3);
-  gl.useProgram(voxels);
-  gl.uniform3fv(loc(voxels, 'edgeColor'), diskColor(1 - (mergeRadius - .83) / 1.4, (.55 + mergeCloud * .85) * .925));
+  for (const shader of [voxels, ejectaVoxels]) {
+    gl.useProgram(shader.program);
+    gl.uniform3fv(shader.edgeColor, diskColor(1 - (mergeRadius - .83) / 1.4, (.55 + mergeCloud * .85) * .925));
+  }
 
   // The donor star dwarfs the hole, with a fixed tidal bulge at the nozzle.
   const step = .132;
@@ -423,6 +435,7 @@ function start(gl) {
     voxel(x * step, y * step, z * step, step * (.90 + random() * .14),
       1.05 + heat * .5, .25 + heat * .28 + patch * .22, .018 + heat * .09, 1);
   }
+  const starCount = instances.length / 8 - diskCount;
   for (let i = 0; i < 8400; i++) {
     const strand = i % 18;
     const lane = strand / 17 * 2 - 1 + (random() - .5) * .24;
@@ -486,16 +499,18 @@ function start(gl) {
     }
   }
 
-  const cube = [];
+  const lensedCount = instances.length / 8 - diskCount - starCount;
+  const cube = [], cubeIndices = [];
   const faces = [
     [[1,0,0], [[1,-1,-1],[1,1,-1],[1,1,1],[1,-1,1]]],
-    [[-1,0,0], [[-1,-1,1],[-1,1,1],[-1,1,-1],[-1,-1,-1]]],
     [[0,1,0], [[-1,1,-1],[-1,1,1],[1,1,1],[1,1,-1]]],
-    [[0,-1,0], [[-1,-1,1],[-1,-1,-1],[1,-1,-1],[1,-1,1]]],
     [[0,0,1], [[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]]],
-    [[0,0,-1], [[1,-1,-1],[-1,-1,-1],[-1,1,-1],[1,1,-1]]],
   ];
-  for (const [normal, corners] of faces) for (const i of [0,1,2,0,2,3]) cube.push(...corners[i].map(v => v * .5), ...normal);
+  for (const [normal, corners] of faces) {
+    const base = cube.length / 6;
+    for (const corner of corners) cube.push(...corner.map(v => v * .5), ...normal);
+    for (const i of [0,1,2,0,2,3]) cubeIndices.push(base + i);
+  }
 
   function attribute(index, size, stride, offset, divisor = 0) {
     gl.enableVertexAttribArray(index);
@@ -508,14 +523,27 @@ function start(gl) {
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
     return b;
   }
-  const cubeVAO = gl.createVertexArray();
-  gl.bindVertexArray(cubeVAO);
   const cubeBuffer = buffer(cube);
-  attribute(0, 3, 24, 0);
-  attribute(1, 3, 24, 12);
-  buffer(instances);
-  attribute(2, 4, 32, 0, 1);
-  attribute(3, 4, 32, 16, 1);
+  const cubeIndexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIndexBuffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(cubeIndices), gl.STATIC_DRAW);
+  function voxelVAO(dataBuffer, offset = 0) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIndexBuffer);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
+    attribute(0, 3, 24, 0);
+    attribute(1, 3, 24, 12);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dataBuffer);
+    attribute(2, 4, 32, offset * 32, 1);
+    attribute(3, 4, 32, offset * 32 + 16, 1);
+    return vao;
+  }
+  const instanceBuffer = buffer(instances);
+  const diskVAO = voxelVAO(instanceBuffer);
+  const starVAO = voxelVAO(instanceBuffer, diskCount);
+  const lensedVAO = voxelVAO(instanceBuffer, diskCount + starCount);
+  const backgroundVAO = voxelVAO(buffer(background));
 
   const streamBuffer = buffer(stream);
   // Position/phase, velocity/mode, then curtain visibility/ejection phase/disk age/padding.
@@ -534,6 +562,7 @@ function start(gl) {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     if (instanced) {
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIndexBuffer);
       gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
       attribute(0, 3, 24, 0);
       attribute(1, 3, 24, 12);
@@ -552,16 +581,23 @@ function start(gl) {
   const simulationVAOs = streamStates.map(state => streamVAO(state, false));
   const feedback = gl.createTransformFeedback();
   let streamState = 0;
+  let hasEjecta = false;
 
-  const sphere = [];
+  const sphere = [], sphereIndices = [];
   function spherePoint(lat, lon) { return [Math.sin(lat) * Math.cos(lon), Math.cos(lat), Math.sin(lat) * Math.sin(lon)]; }
+  for (let y = 0; y <= 48; y++) for (let x = 0; x <= 96; x++) {
+    sphere.push(...spherePoint(y / 48 * Math.PI, x / 96 * Math.PI * 2));
+  }
   for (let y = 0; y < 48; y++) for (let x = 0; x < 96; x++) {
-    const a = y / 48 * Math.PI, b = (y + 1) / 48 * Math.PI;
-    const c = x / 96 * Math.PI * 2, d = (x + 1) / 96 * Math.PI * 2;
-    sphere.push(...spherePoint(a,c), ...spherePoint(b,c), ...spherePoint(b,d), ...spherePoint(a,c), ...spherePoint(b,d), ...spherePoint(a,d));
+    const a = y * 97 + x, b = a + 97;
+    // Outward winding: cull this sphere's back faces, not the mirrored voxel faces.
+    sphereIndices.push(a, b + 1, b, a, a + 1, b + 1);
   }
   const sphereVAO = gl.createVertexArray();
   gl.bindVertexArray(sphereVAO);
+  const sphereIndexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sphereIndexBuffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sphereIndices), gl.STATIC_DRAW);
   buffer(sphere);
   attribute(0, 3, 12, 0);
   const screenVAO = gl.createVertexArray();
@@ -574,6 +610,24 @@ function start(gl) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const depth = gl.createRenderbuffer();
+  const backgroundFramebuffer = gl.createFramebuffer();
+  const backgroundTexture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, backgroundTexture);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  let bgCacheValid = false;
+  const previousVP = new Float32Array(16);
+  const backgroundCopy = program(`#version 300 es
+    precision highp float;
+    out vec2 uv;
+    void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,1.,1.);}`, `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    uniform sampler2D image;
+    out vec4 color;
+    void main(){color=vec4(texture(image,uv).rgb,1.);}`);
   const bloomTargets = [0, 1].map(() => {
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -597,6 +651,15 @@ function start(gl) {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Incomplete scene framebuffer');
+    gl.bindTexture(gl.TEXTURE_2D, backgroundTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, backgroundFramebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, backgroundTexture, 0);
+    // Cache generation runs before the scene's depth clear, so both can share one depth buffer.
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Incomplete background framebuffer');
+    bgCacheValid = false;
+    previousVP.fill(0);
     bloomWidth = Math.max(1, Math.round(canvas.width / 4));
     bloomHeight = Math.max(1, Math.round(canvas.height / 4));
     for (const target of bloomTargets) {
@@ -706,6 +769,15 @@ function start(gl) {
   });
   canvas.addEventListener('webglcontextrestored', () => location.reload());
 
+  function drawVoxels(shader, vao, count, vp, eye) {
+    gl.useProgram(shader.program);
+    gl.uniformMatrix4fv(shader.vp, false, vp);
+    gl.uniform1f(shader.time, elapsed);
+    gl.uniform3fv(shader.eye, eye);
+    gl.bindVertexArray(vao);
+    gl.drawElementsInstanced(gl.TRIANGLES, cubeIndices.length, gl.UNSIGNED_SHORT, 0, count);
+  }
+
   function requestFrame() { if (frame === null && !document.hidden) frame = requestAnimationFrame(render); }
   function render(now) {
     frame = null;
@@ -719,6 +791,7 @@ function start(gl) {
     const eye = [-.1 + smoothPointer[0] * 2.4, .8 + distance * .38 + smoothPointer[1] * 1.6, .15 + distance * .925];
     const vp = viewProjection(eye, aspect);
     if (dt > 0) {
+      if (strokes.length > 0) hasEjecta = true;
       for (let i = 0; i < strokes.length; i++) {
         const { from, to, dt } = strokes[i];
         strokeData.set([from.x, from.y, to.x, to.y], i * 4);
@@ -746,36 +819,56 @@ function start(gl) {
       strokes.length = 0;
     }
     gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.enable(gl.DEPTH_TEST);
     gl.clearColor(.0015, .0018, .0035, 1);
+    const sameView = vp.every((value, i) => value === previousVP[i]);
+    previousVP.set(vp);
+    if (!sameView) bgCacheValid = false;
+    if (sameView && !bgCacheValid) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, backgroundFramebuffer);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      drawVoxels(backdrop, backgroundVAO, background.length / 8, vp, eye);
+      bgCacheValid = true;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.useProgram(shadow);
     gl.uniformMatrix4fv(uniforms.shadowVP, false, vp);
     gl.uniform3fv(uniforms.eye, eye);
     gl.bindVertexArray(sphereVAO);
-    gl.drawArrays(gl.TRIANGLES, 0, sphere.length / 3);
-    gl.useProgram(voxels);
-    gl.uniformMatrix4fv(uniforms.vp, false, vp);
-    gl.uniform1f(uniforms.time, elapsed);
-    gl.uniform1i(uniforms.ejecta, 0);
-    gl.bindVertexArray(cubeVAO);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, instances.length / 8);
-    gl.bindVertexArray(streamVAOs[streamState]);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, stream.length / 8);
-    gl.uniform1i(uniforms.ejecta, 1);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, stream.length / 8);
+    gl.enable(gl.CULL_FACE);
+    gl.drawElements(gl.TRIANGLES, sphereIndices.length, gl.UNSIGNED_SHORT, 0);
+    gl.disable(gl.CULL_FACE);
+    drawVoxels(diskVoxels, diskVAO, diskCount, vp, eye);
+    drawVoxels(starVoxels, starVAO, starCount, vp, eye);
+    drawVoxels(lensedVoxels, lensedVAO, lensedCount, vp, eye);
+    drawVoxels(voxels, streamVAOs[streamState], stream.length / 8, vp, eye);
+    // Before any stroke every ejecta instance is rejected; do not submit the draw at all.
+    if (hasEjecta) drawVoxels(ejectaVoxels, streamVAOs[streamState], stream.length / 8, vp, eye);
+    if (sameView && bgCacheValid) {
+      // Sky is behind all foreground geometry. Fill only untouched depth, without a depth blit.
+      gl.depthFunc(gl.EQUAL);
+      gl.depthMask(false);
+      gl.useProgram(backgroundCopy);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, backgroundTexture);
+      gl.bindVertexArray(screenVAO);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.depthMask(true);
+      gl.depthFunc(gl.LESS);
+    } else {
+      drawVoxels(backdrop, backgroundVAO, background.length / 8, vp, eye);
+    }
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(screenVAO);
     // Separable, quarter-resolution bloom avoids noisy sampling halos.
-    gl.useProgram(blur);
     gl.activeTexture(gl.TEXTURE0);
     gl.viewport(0, 0, bloomWidth, bloomHeight);
     for (let i = 0; i < 2; i++) {
+      gl.useProgram(blur[i]);
       gl.bindFramebuffer(gl.FRAMEBUFFER, bloomTargets[i].framebuffer);
       gl.bindTexture(gl.TEXTURE_2D, i === 0 ? texture : bloomTargets[0].texture);
-      gl.uniform2f(uniforms.direction, i === 0 ? 1.5 / bloomWidth : 0, i === 1 ? 1.5 / bloomHeight : 0);
-      gl.uniform1i(uniforms.extractLight, i === 0 ? 1 : 0);
+      gl.uniform2f(uniforms.direction[i], i === 0 ? 1.5 / bloomWidth : 0, i === 1 ? 1.5 / bloomHeight : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
