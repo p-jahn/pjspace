@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-scene="space">
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,34 +8,69 @@
     <title>P. Jahn</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23030305'/%3E%3Cellipse cx='16' cy='16' rx='14' ry='6' fill='none' stroke='%23ffb357' stroke-width='3' transform='rotate(-25 16 16)'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23030305'/%3E%3C/svg%3E">
     <style>
-      :root { color-scheme: dark; background: #030305; }
+      :root {
+        color-scheme: dark;
+        --page-background: #030305;
+        --panel: #090b10;
+        --text: #b7b2ab;
+        --bright: #eee2cf;
+        --accent: #e9b86f;
+        --button-start: #2a2118;
+        --button-end: #100f12;
+        --button-text: #f0d9b5;
+        background: var(--page-background);
+      }
+      :root[data-scene="beach"] {
+        --page-background: #050a14;
+        --panel: #0b1420;
+        --text: #acbbc9;
+        --bright: #d9e8f4;
+        --accent: #91b6d1;
+        --button-start: #1b2b3a;
+        --button-end: #0b121d;
+        --button-text: #cbddeb;
+      }
       * { box-sizing: border-box; }
       html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
       canvas { display: block; width: 100%; height: 100%; touch-action: pinch-zoom; }
-      .motion-control { position: fixed; top: max(20px, env(safe-area-inset-top)); right: max(20px, env(safe-area-inset-right)); display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; border: 1px solid #ffffff12; border-radius: 3px; background: #090b10d9; color: #b7b2ab; font: 12px/1.4 system-ui, sans-serif; cursor: pointer; user-select: none; }
-      .motion-control:hover { border-color: #a683504d; color: #eee2cf; }
-      .motion-control input { appearance: none; position: relative; width: 15px; height: 15px; margin: 0; border: 1px solid #75644d; border-radius: 1px; background: #141416; cursor: pointer; }
-      .motion-control input:checked { background: #e9b86f; border-color: #e9b86f; }
-      .motion-control input:checked::after { content: ''; position: absolute; left: 4px; top: 1px; width: 4px; height: 8px; border: solid #20170d; border-width: 0 2px 2px 0; transform: rotate(45deg); }
-      .github { position: fixed; bottom: max(32px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; min-height: 54px; padding: 0 23px; border: 1px solid #a87c446b; border-radius: 2px; background: linear-gradient(135deg, #2a2118f5, #100f12f5 65%); box-shadow: inset 0 1px #ffe0a71a, 0 4px 0 -1px #070709, 0 5px 0 -1px #a87c4438, 0 0 38px #ffad3b0d; color: #f0d9b5; font: 500 15px/1 system-ui, sans-serif; letter-spacing: .03em; text-decoration: none; }
-      .github::before, .github::after { content: ''; position: absolute; width: 4px; height: 4px; background: #efbc75; box-shadow: 0 0 8px #ffc67540; }
+      .controls { position: fixed; top: max(20px, env(safe-area-inset-top)); right: max(20px, env(safe-area-inset-right)); display: grid; gap: 8px; color: var(--text); font: 12px/1.4 system-ui, sans-serif; }
+      .control-panel { margin: 0; padding: 0; min-width: 0; border: 1px solid color-mix(in srgb, var(--text) 12%, transparent); border-radius: 3px; background: color-mix(in srgb, var(--panel) 85%, transparent); }
+      .control { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 14px; cursor: pointer; user-select: none; }
+      .control:hover { color: var(--bright); background: color-mix(in srgb, var(--accent) 5%, transparent); }
+      .control-panel:has(:focus-visible), .control-panel:hover { border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+      .control input { appearance: none; flex: 0 0 15px; position: relative; width: 15px; height: 15px; margin: 0; border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--panel)); border-radius: 1px; background: var(--panel); cursor: pointer; }
+      .control input:checked { background: var(--accent); border-color: var(--accent); }
+      .control input[type="checkbox"]:checked::after { content: ''; position: absolute; left: 4px; top: 1px; width: 4px; height: 8px; border: solid var(--panel); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+      .control input[type="radio"] { border-radius: 50%; }
+      .control input[type="radio"]:checked { box-shadow: inset 0 0 0 3px var(--panel); }
+      .scene-controls legend { float: left; width: 100%; padding: 10px 14px 2px; color: var(--bright); font-size: 11px; }
+      .scene-controls .control { clear: both; }
+      .github { position: fixed; bottom: max(32px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 12px; min-height: 54px; padding: 0 23px; border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent); border-radius: 2px; background: linear-gradient(135deg, color-mix(in srgb, var(--button-start) 96%, transparent), color-mix(in srgb, var(--button-end) 96%, transparent) 65%); box-shadow: inset 0 1px color-mix(in srgb, var(--accent) 10%, transparent), 0 4px 0 -1px var(--page-background), 0 5px 0 -1px color-mix(in srgb, var(--accent) 22%, transparent), 0 0 38px color-mix(in srgb, var(--accent) 5%, transparent); color: var(--button-text); font: 500 15px/1 system-ui, sans-serif; letter-spacing: .03em; text-decoration: none; }
+      .github::before, .github::after { content: ''; position: absolute; width: 4px; height: 4px; background: var(--accent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent); }
       .github::before { top: -2px; left: -2px; }
       .github::after { bottom: -2px; right: -2px; }
-      .github:hover { border-color: #e7b56f; background: linear-gradient(135deg, #3b2b1cf5, #191316f5 65%); color: #fff0d8; box-shadow: inset 0 1px #ffe0a72b, 0 4px 0 -1px #070709, 0 5px 0 -1px #a87c446b, 0 0 38px #ffad3b21; }
+      .github:hover { border-color: var(--accent); background: linear-gradient(135deg, color-mix(in srgb, var(--button-start) 88%, var(--accent)), var(--button-end) 65%); color: var(--bright); box-shadow: inset 0 1px color-mix(in srgb, var(--accent) 17%, transparent), 0 4px 0 -1px var(--page-background), 0 5px 0 -1px color-mix(in srgb, var(--accent) 42%, transparent), 0 0 38px color-mix(in srgb, var(--accent) 13%, transparent); }
       .github svg { width: 20px; height: 20px; }
-      .github .arrow { margin-left: 8px; color: #ba9361; font-size: 18px; }
-      :focus-visible { outline: 2px solid #ffcf8a; outline-offset: 5px; }
+      .github .arrow { margin-left: 8px; color: var(--accent); font-size: 18px; }
+      :focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; }
       @media (max-width: 600px), (max-height: 450px) {
-        .motion-control { top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); }
+        .controls { top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); }
         .github { bottom: max(24px, env(safe-area-inset-bottom)); min-height: 48px; padding: 0 20px; }
       }
-      #fallback { position: absolute; inset: 0; display: none; place-items: center; color: #b5aaa0; font: 14px/1.6 system-ui, sans-serif; padding: 32px; text-align: center; }
+      #fallback { position: absolute; inset: 0; display: none; place-items: center; color: var(--text); font: 14px/1.6 system-ui, sans-serif; padding: 32px; text-align: center; pointer-events: none; }
     </style>
     <script type="module" src="./scene.js"></script>
   </head>
   <body>
     <canvas aria-label="A golden voxel star feeding a black hole's rotating accretion disk, with faint voxel galaxies and nebulae in the distance. Move your pointer or swipe to disturb the stream. Press Space to pause." role="img"></canvas>
-    <label class="motion-control"><input id="static-background" type="checkbox">Static background</label>
+    <div class="controls">
+      <label class="control control-panel"><input id="static-background" type="checkbox">Static background</label>
+      <fieldset class="scene-controls control-panel">
+        <legend>Scene</legend>
+        <label class="control"><input type="radio" name="scene" value="space" checked>Black hole</label>
+        <label class="control"><input type="radio" name="scene" value="beach">Moonlit beach</label>
+      </fieldset>
+    </div>
     <a class="github" href="https://github.com/p-jahn" aria-label="Visit p-jahn on GitHub">
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .75a11.25 11.25 0 0 0-3.56 21.92c.56.1.77-.24.77-.54v-2.1c-3.13.68-3.79-1.33-3.79-1.33-.51-1.3-1.25-1.65-1.25-1.65-1.02-.7.08-.68.08-.68 1.13.08 1.72 1.16 1.72 1.16 1 1.72 2.63 1.22 3.27.93.1-.73.39-1.22.71-1.5-2.5-.28-5.13-1.25-5.13-5.56 0-1.23.44-2.23 1.16-3.02-.12-.29-.5-1.43.11-2.98 0 0 .95-.3 3.1 1.15a10.8 10.8 0 0 1 5.63 0c2.15-1.46 3.1-1.15 3.1-1.15.61 1.55.23 2.69.11 2.98.72.79 1.16 1.79 1.16 3.02 0 4.32-2.63 5.27-5.14 5.55.4.35.76 1.04.76 2.1v3.08c0 .3.2.65.77.54A11.25 11.25 0 0 0 12 .75Z"/></svg>
       GitHub<span class="arrow" aria-hidden="true">↗</span>
