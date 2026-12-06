@@ -57,6 +57,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     uniform float time;
     uniform vec3 eye;
     uniform vec3 edgeColor;
+    uniform float viewportHeight;
     const bool ejecta=${detached};
     out vec3 vColor;
     mat3 turn(float a) {
@@ -178,6 +179,12 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       // Mirror three indexed faces into the octant facing the eye; never submit the other half.
       vec3 localEye=transpose(rotation)*(eye-p);
       vec3 sides=step(vec3(0.),localEye)*2.-1.;
+      if(type>5.5 && tint.w<4.5) {
+        // Keep distant stars at least 1.25 screen pixels wide, without inflating nebulae.
+        float depth=(vp*vec4(p,1.)).w;
+        float projection=length(vec3(vp[0][1],vp[1][1],vp[2][1]));
+        size=max(size,2.5*depth/(projection*viewportHeight));
+      }
       vec3 vWorld=p+rotation*(position*sides)*size;
       vec3 vNormal=rotation*(normal*sides);
       // The nozzle and freshly stripped plasma share a white-gold heat bloom.
@@ -382,7 +389,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   const loc = (p, name) => gl.getUniformLocation(p, name);
   function voxelProgram(type, detached = false) {
     const p = program(vertex(type, detached), fragment);
-    return { program: p, ...Object.fromEntries(["vp", "time", "eye", "edgeColor"].map((name) => [name, loc(p, name)])) };
+    return { program: p, ...Object.fromEntries(["vp", "time", "eye", "edgeColor", "viewportHeight"].map((name) => [name, loc(p, name)])) };
   }
   const diskVoxels = voxelProgram(0), starVoxels = voxelProgram(1), voxels = voxelProgram(2);
   const surfaceVoxels = voxelProgram(3);
@@ -720,6 +727,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     gl.uniformMatrix4fv(shader.vp, false, vp);
     gl.uniform1f(shader.time, elapsed);
     gl.uniform3fv(shader.eye, eye);
+    gl.uniform1f(shader.viewportHeight, Math.min(canvas.height, canvas.clientHeight));
     gl.bindVertexArray(vao);
     gl.drawElementsInstanced(gl.TRIANGLES, cubeIndices.length, gl.UNSIGNED_SHORT, 0, count);
   }
@@ -873,6 +881,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         c+=vec3(.006,.002,.010)*smoothstep(0.,100.,world.x)*exp(-distance*.002);
         c=mix(c,vec3(.009,.019,.032),1.-exp(-distance*.002));
         c+=vec3(.045,.060,.075)*exp(-pow((distance-1800.)/140.,2.))*(.20+.80*path);
+        c*=1.25;
       }
       if(kind==2.) {
         // A few ragged patches on upward faces, anchored before responsive framing.
@@ -886,8 +895,10 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         float diffuse=max(dot(face,towardMoon),0.);
         // Reflected moonlight scatters up from the beach, fading with world height.
         float beachBounce=exp(-max(world.y,0.)*.22);
-        c=stone*(.11+.08*max(face.y,0.)+moonVisibility*(beachBounce*(.25+.24*max(face.y,0.))+.58*diffuse));
-        c*=.60+.40*smoothstep(-9.,-4.,world.z);
+        // Soften the lighting increase above the resting moon's visibility.
+        float cliffVisibility=moonVisibility-.30*max(moonVisibility-.40,0.);
+        c=stone*(.11+.08*max(face.y,0.)+cliffVisibility*(beachBounce*(.25+.24*max(face.y,0.))+.58*diffuse));
+        c*=1.30*(.60+.40*smoothstep(-9.,-4.,world.z));
       }
       if(kind==3.) {
         vec3 n=normalize((center-moonPosition)/vec3(1.,1.,.22));
@@ -924,6 +935,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     uniform vec3 moonPosition;
     uniform float moonVisibility;
     uniform float framing;
+    uniform float viewportHeight;
     uniform highp sampler2D obstacles;
     out vec3 world;
     out vec3 face;
@@ -1023,6 +1035,12 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       if(kind==2.||kind==4.) p.x*=framing;
       center=p;
       if(kind==1.) center.y+=dimensions.y*data.w*.5;
+      if(kind==5.) {
+        // Preserve the voxel shape while preventing subpixel stars on small displays.
+        float depth=(vp*vec4(p,1.)).w;
+        float projection=length(vec3(vp[0][1],vp[1][1],vp[2][1]));
+        dimensions*=max(1.,2.5*depth/(projection*viewportHeight*data.w));
+      }
       // Mirror three faces toward the camera instead of submitting hidden faces.
       vec3 sides=step(vec3(0.),eye-p)*2.-1.;
       world=p+position*sides*dimensions*data.w;
@@ -1112,7 +1130,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     }`;
   function material(type, opaque = false) {
     const shader = program(vertex(type), fragment(type, opaque));
-    const uniforms = Object.fromEntries(["vp", "time", "moonPosition", "moonVisibility", "eye", "framing", "obstacles"].map((n) => [n, gl.getUniformLocation(shader, n)]));
+    const uniforms = Object.fromEntries(["vp", "time", "moonPosition", "moonVisibility", "eye", "framing", "viewportHeight", "obstacles"].map((n) => [n, gl.getUniformLocation(shader, n)]));
     return { shader, uniforms };
   }
   const materials = Array.from({ length: 7 }, (_, type) => material(type, type === 1));
@@ -1630,6 +1648,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       gl.uniform1f(uniforms.moonVisibility, moonVisibility);
       gl.uniform1i(uniforms.obstacles, 0);
       gl.uniform1f(uniforms.framing, Math.min(1, aspect / 1.5));
+      gl.uniform1f(uniforms.viewportHeight, Math.min(canvas.height, canvas.clientHeight));
       gl.drawElementsInstanced(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0, count);
     };
     if (!cachedMoon || moonPosition.some((v, i) => v !== cachedMoon[i])) {
