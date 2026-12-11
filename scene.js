@@ -1,5 +1,5 @@
 // Native WebGL 2 voxel scenes. Shared controls and rendering lifecycle follow below.
-function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, cubeIndexBuffer, cubeIndices, multiply }) {
+function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cubeBuffer, cubeIndexBuffer, cubeIndices, multiply }) {
   // Rendering and simulation use the same path so strokes hit the visible stream.
   const streamPath = `
     vec3 streamPoint(vec3 parcel,float travel,float clock,out float u,out float merge,out float angle) {
@@ -32,8 +32,9 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       float facing=max(dot(direction,pull),0.);
       vec3 across=p-pull*dot(p,pull);
       // Keep a shallow tidal bulge; loose grains, not solid voxels, form the neck.
-      p-=across*.12*pow(facing,4.);
-      p+=pull*.10*pow(facing,3.);
+      float f2=facing*facing;
+      p-=across*.12*f2*f2;
+      p+=pull*.10*f2*facing;
       if(facing>.42) {
         // Broad, uneven folds strain toward the release area, not into a pointed neck.
         float strain=smoothstep(.42,.86,facing)*(1.-smoothstep(.96,1.,facing));
@@ -57,7 +58,8 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     uniform float time;
     uniform vec3 eye;
     uniform vec3 edgeColor;
-    uniform float viewportHeight;
+    uniform float starScale;
+    uniform float phaseOffset;
     const bool ejecta=${detached};
     out vec3 vColor;
     mat3 turn(float a) {
@@ -78,8 +80,8 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       vec3 emission=tint.rgb;
       mat3 rotation=mat3(1.);
       if(type<0.5) {
-        // Kepler-inspired differential rotation, deliberately slow.
-        float a=p.y - time * (0.065 + 0.16 / pow(p.x,1.5));
+        // Kepler-inspired differential rotation, deliberately slow (angular speed precomputed in tint.w).
+        float a=p.y - time * tint.w;
         float ripple=sin(a*3.+p.x*7.-time*.12)*.035+sin(a*7.-p.x*11.+time*.09)*.015;
         p=disk(vec3(cos(a)*p.x,p.z+ripple,sin(a)*p.x));
         rotation=turn(a);
@@ -109,7 +111,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         } else {
           float u, angle;
           // In the detached program the unused return value (spread/ripple) is eliminated.
-          vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : positionPhase.w,time,u,merge,angle);
+          vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : fract(positionPhase.w+phaseOffset),time,u,merge,angle);
           // Heat belongs to each moving parcel; only its cooling follows the path.
           float parcelHeat=.18+.82*smoothstep(-.45,.55,sin(data.x*61.+data.z*1.7+sin(data.y*3.)));
           egress=(1.-smoothstep(.015,.30,u))*parcelHeat*.55;
@@ -182,14 +184,13 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       if(type>5.5 && tint.w<4.5) {
         // Keep distant stars at least 1.25 screen pixels wide, without inflating nebulae.
         float depth=(vp*vec4(p,1.)).w;
-        float projection=length(vec3(vp[0][1],vp[1][1],vp[2][1]));
-        size=max(size,2.5*depth/(projection*viewportHeight));
+        size=max(size,depth*starScale);
       }
       vec3 vWorld=p+rotation*(position*sides)*size;
       vec3 vNormal=rotation*(normal*sides);
       // The nozzle and freshly stripped plasma share a white-gold heat bloom.
       vColor=emission+vec3(1.4,1.3,.65)*egress;
-      vec3 light=normalize(vec3(-4.7,1.8,0.)-vWorld);
+      vec3 light=normalize(vec3(-4.7,1.8,0.)-p);
       float diffuse=max(dot(vNormal,light),0.);
       float top=max(dot(vNormal,normalize(vec3(-.4,1.,.5))),0.);
       float shade=.25+diffuse*.55+top*.38;
@@ -219,6 +220,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     uniform mat4 vp;
     uniform float time;
     uniform float dt;
+    uniform float phaseOffset;
     uniform vec2 viewport;
     uniform int strokeCount;
     uniform vec4 strokes[16];
@@ -228,40 +230,44 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     out vec4 nextRecovery;
     ${streamPath}
     void main() {
-      float u, merge, angle;
       // Modes: attached, returning to disk, returning to star, orbiting on disk.
-      float phase=positionPhase.w, mode=velocityMode.w;
+      float phase=fract(positionPhase.w+phaseOffset), mode=velocityMode.w;
       vec4 wake=recovery;
-      vec3 base=streamPoint(data.xyz,phase,time-dt,u,merge,angle);
       vec3 offset=positionPhase.xyz, velocity=velocityMode.xyz;
-      vec3 p=mode<.5 ? base+offset : offset;
-      vec3 rowX=vec3(vp[0][0],vp[1][0],vp[2][0]);
-      vec3 rowY=vec3(vp[0][1],vp[1][1],vp[2][1]);
-      vec3 right=normalize(rowX), up=normalize(rowY);
-      vec4 clip=vp*vec4(p,1.);
-      vec2 screen=(clip.xy/clip.w*vec2(.5,-.5)+.5)*viewport;
-      vec2 unitsPerPixel=2.*clip.w/(vec2(length(rowX),length(rowY))*viewport);
-      float brush=clamp(min(viewport.x,viewport.y)*.045,14.,40.);
-      for(int i=0;i<16;i++) {
-        if(i>=strokeCount || mode>2.5 || (mode<.5 && wake.x<.5)) break;
-        vec2 segment=strokes[i].zw-strokes[i].xy;
-        float along=clamp(dot(screen-strokes[i].xy,segment)/max(dot(segment,segment),.001),0.,1.);
-        float separation=length(screen-strokes[i].xy-segment*along)/brush;
-        float influence=1.-smoothstep(0.,1.,separation);
-        vec2 speed=strokeSpeeds[i].xy*unitsPerPixel;
-        vec3 kick=(right*speed.x-up*speed.y)*min(strokeSpeeds[i].z*8.,.5);
-        // Bound every kick as well as the resulting velocity, even for huge cursor jumps.
-        kick*=min(1.,4.5/max(length(kick),.001))*influence;
-        velocity+=kick;
-        float threshold=1.6+fract(data.x*17.+data.z*3.1)*1.2;
-        if(mode<.5 && length(velocity)>threshold) {
-          vec4 starClip=vp*vec4(-4.7,1.8,0.,1.);
-          vec2 starScreen=(starClip.xy/starClip.w*vec2(.5,-.5)+.5)*viewport;
-          float captureRadius=2.65*length(rowY)/starClip.w*viewport.y*.5*4./3.;
-          mode=length(screen-starScreen)<captureRadius ? 2. : 1.;
-          wake.x=0.; wake.y=phase;
-          vec3 nextBase=streamPoint(data.xyz,min(phase+dt*.065,.999999),time,u,merge,angle);
-          velocity+=(nextBase-base)/max(dt,.001);
+      vec3 p=offset;
+      if(strokeCount>0 && mode<2.5 && (mode>=.5 || wake.x>=.5)) {
+        float u, merge, angle;
+        vec3 base=streamPoint(data.xyz,phase,time-dt,u,merge,angle);
+        p=mode<.5 ? base+offset : offset;
+        vec3 rowX=vec3(vp[0][0],vp[1][0],vp[2][0]);
+        vec3 rowY=vec3(vp[0][1],vp[1][1],vp[2][1]);
+        vec3 right=normalize(rowX), up=normalize(rowY);
+        vec4 clip=vp*vec4(p,1.);
+        vec2 screen=(clip.xy/clip.w*vec2(.5,-.5)+.5)*viewport;
+        vec2 unitsPerPixel=2.*clip.w/(vec2(length(rowX),length(rowY))*viewport);
+        float brush=clamp(min(viewport.x,viewport.y)*.045,14.,40.);
+        for(int i=0;i<16;i++) {
+          if(i>=strokeCount || mode>2.5 || (mode<.5 && wake.x<.5)) break;
+          vec2 segment=strokes[i].zw-strokes[i].xy;
+          float along=clamp(dot(screen-strokes[i].xy,segment)/max(dot(segment,segment),.001),0.,1.);
+          float separation=length(screen-strokes[i].xy-segment*along)/brush;
+          float influence=1.-smoothstep(0.,1.,separation);
+          vec2 speed=strokeSpeeds[i].xy*unitsPerPixel;
+          vec3 kick=(right*speed.x-up*speed.y)*min(strokeSpeeds[i].z*8.,.5);
+          // Bound every kick as well as the resulting velocity, even for huge cursor jumps.
+          kick*=min(1.,4.5/max(length(kick),.001))*influence;
+          velocity+=kick;
+          float threshold=1.6+fract(data.x*17.+data.z*3.1)*1.2;
+          if(mode<.5 && length(velocity)>threshold) {
+            vec4 starClip=vp*vec4(-4.7,1.8,0.,1.);
+            vec2 starScreen=(starClip.xy/starClip.w*vec2(.5,-.5)+.5)*viewport;
+            float captureRadius=2.65*length(rowY)/starClip.w*viewport.y*.5*4./3.;
+            mode=length(screen-starScreen)<captureRadius ? 2. : 1.;
+            offset=p;
+            wake.x=0.; wake.y=phase;
+            vec3 nextBase=streamPoint(data.xyz,min(phase+dt*.065,.999999),time,u,merge,angle);
+            velocity+=(nextBase-base)/max(dt,.001);
+          }
         }
       }
       if(mode<.5) {
@@ -270,7 +276,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         offset+=velocity*dt;
       } else if(mode>2.5) {
         // Once caught, join the disk's clockwise differential rotation and dissolve into it.
-        vec2 local=p.xz-vec2(5.3,0.);
+        vec2 local=offset.xz-vec2(5.3,0.);
         float radius=length(local);
         float a=atan(local.y,local.x)-dt*(.065+.16/pow(radius,1.5));
         local=vec2(cos(a),sin(a))*radius;
@@ -279,6 +285,12 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         wake.z+=dt;
         if(wake.z>=1.) { mode=0.; offset=vec3(0.); }
       } else {
+        p=offset;
+        vec3 rowX=vec3(vp[0][0],vp[1][0],vp[2][0]);
+        vec3 rowY=vec3(vp[0][1],vp[1][1],vp[2][1]);
+        float lenX=length(rowX), lenY=length(rowY);
+        vec3 right=rowX/lenX, up=rowY/lenY;
+        vec4 clip=vp*vec4(p,1.);
         vec2 local=p.xz-vec2(5.3,0.);
         float radius=length(local);
         vec2 radial=normalize(local);
@@ -298,11 +310,11 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         ndc=clip.xy/clip.w;
         // Test the bounds directly: tiny GPU rounding residuals are not edge hits.
         if(abs(ndc.x)>.95) {
-          p-=right*(ndc.x-sign(ndc.x)*.95)*clip.w/length(rowX);
+          p-=right*(ndc.x-sign(ndc.x)*.95)*clip.w/lenX;
           velocity-=right*dot(velocity,right);
         }
         if(abs(ndc.y)>.95) {
-          p-=up*(ndc.y-sign(ndc.y)*.95)*clip.w/length(rowY);
+          p-=up*(ndc.y-sign(ndc.y)*.95)*clip.w/lenY;
           velocity-=up*dot(velocity,up);
         }
         offset=p;
@@ -345,7 +357,14 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
   const blurWeights = Array.from({ length: 19 }, (_, i) => Math.exp(-((i - 9) ** 2) / 24));
   const blurWeightSum = blurWeights.reduce((sum, weight) => sum + weight, 0);
-  const blurFragment = (extract) => `#version 300 es
+  // Hardware bilinear pairs matching the same sigma = 1.5 * sqrt(12) texel Gaussian in fewer taps.
+  const linearPairs = Array.from({ length: 7 }, (_, i) => {
+    const a = i * 2 + 1, b = a + 1;
+    const wa = Math.exp(-(a * a) / 54), wb = Math.exp(-(b * b) / 54);
+    return { w: wa + wb, o: (a * wa + b * wb) / (wa + wb) };
+  });
+  const linearSum = 1 + 2 * linearPairs.reduce((s, p) => s + p.w, 0);
+  const blurExtractFragment = `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D image;
@@ -353,7 +372,7 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     out vec4 color;
     vec3 sampleLight(vec2 p) {
       vec3 c=texture(image,p).rgb;
-      ${extract ? "c*=smoothstep(.25,.85,max(c.r,max(c.g,c.b)));" : ""}
+      c*=smoothstep(.25,.85,max(c.r,max(c.g,c.b)));
       return c;
     }
     void main(){
@@ -365,6 +384,33 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       }
       color=vec4(total,1.);
     }`;
+  const blurLinearFragment = `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    uniform sampler2D image;
+    uniform vec2 direction;
+    out vec4 color;
+    void main(){
+      const float w0=${(1 / linearSum).toFixed(10)};
+      const float weights[7]=float[7](${linearPairs.map((p) => (p.w / linearSum).toFixed(10)).join(",")});
+      const float offsets[7]=float[7](${linearPairs.map((p) => p.o.toFixed(6)).join(",")});
+      vec3 total=texture(image,uv).rgb*w0;
+      for(int i=0;i<7;i++){
+        vec2 offset=direction*offsets[i];
+        total+=(texture(image,uv+offset).rgb+texture(image,uv-offset).rgb)*weights[i];
+      }
+      color=vec4(total,1.);
+    }`;
+  const backgroundCopyVertex = `#version 300 es
+    precision highp float;
+    out vec2 uv;
+    void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,1.,1.);}`;
+  const backgroundCopyFragment = `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    uniform sampler2D image;
+    out vec4 color;
+    void main(){color=vec4(texture(image,uv).rgb,1.);}`;
   const screenFragment = `#version 300 es
     precision highp float;
     in vec2 uv;
@@ -387,21 +433,30 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       color=vec4(c*vignette,1.);
     }`;
   const loc = (p, name) => gl.getUniformLocation(p, name);
-  function voxelProgram(type, detached = false) {
-    const p = program(vertex(type, detached), fragment);
-    return { program: p, ...Object.fromEntries(["vp", "time", "eye", "edgeColor", "viewportHeight"].map((name) => [name, loc(p, name)])) };
+  const compiled = compilePrograms([
+    [vertex(0), fragment],
+    [vertex(1), fragment],
+    [vertex(2), fragment],
+    [vertex(3), fragment],
+    [vertex(5), fragment],
+    [vertex(6), fragment],
+    [vertex(2, true), fragment],
+    [simulationVertex, `#version 300 es
+      precision mediump float;
+      out vec4 color;
+      void main(){color=vec4(0.);}`, ["nextPositionPhase", "nextVelocityMode", "nextRecovery"]],
+    [sphereVertex, sphereFragment],
+    [screenVertex, blurExtractFragment],
+    [screenVertex, blurLinearFragment],
+    [screenVertex, screenFragment],
+    [backgroundCopyVertex, backgroundCopyFragment],
+  ]);
+  function wrapVoxel(p) {
+    return { program: p, vp: loc(p, "vp"), time: loc(p, "time"), eye: loc(p, "eye"), edgeColor: loc(p, "edgeColor"), starScale: loc(p, "starScale"), phaseOffset: loc(p, "phaseOffset") };
   }
-  const diskVoxels = voxelProgram(0), starVoxels = voxelProgram(1), voxels = voxelProgram(2);
-  const surfaceVoxels = voxelProgram(3);
-  const lensedVoxels = voxelProgram(5), backdrop = voxelProgram(6), ejectaVoxels = voxelProgram(2, true);
-  const simulation = program(simulationVertex, `#version 300 es
-    precision mediump float;
-    out vec4 color;
-    void main(){color=vec4(0.);}`, ["nextPositionPhase", "nextVelocityMode", "nextRecovery"]);
-  const shadow = program(sphereVertex, sphereFragment);
-  const blur = [true, false].map((extract) => program(screenVertex, blurFragment(extract)));
-  const composite = program(screenVertex, screenFragment);
-  const simulationUniforms = Object.fromEntries(["vp", "time", "dt", "viewport", "strokeCount", "strokes", "strokeSpeeds"].map((name) => [name, loc(simulation, name)]));
+  const [diskVoxels, starVoxels, voxels, surfaceVoxels, lensedVoxels, backdrop, ejectaVoxels] = compiled.slice(0, 7).map(wrapVoxel);
+  const simulation = compiled[7], shadow = compiled[8], blur = [compiled[9], compiled[10]], composite = compiled[11], backgroundCopy = compiled[12];
+  const simulationUniforms = Object.fromEntries(["vp", "time", "dt", "phaseOffset", "viewport", "strokeCount", "strokes", "strokeSpeeds"].map((name) => [name, loc(simulation, name)]));
   const uniforms = { shadowVP: loc(shadow, "vp"), eye: loc(shadow, "eye"), direction: blur.map((p) => loc(p, "direction")), star: loc(composite, "star"), resolution: loc(composite, "resolution") };
   gl.useProgram(composite);
   gl.uniform1i(loc(composite, "glow"), 1);
@@ -414,15 +469,15 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   function voxel(x, y, z, size, r, g, b, type) {
     (type === 2 ? stream : type === 4 || type === 6 ? background : instances).push(x, y, z, size, r, g, b, type);
   }
+  function hash2(a, b) {
+    const n = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
+    return n - Math.floor(n);
+  }
   function noise(x, y) {
     const ix = Math.floor(x), iy = Math.floor(y);
-    const hash = (a, b) => {
-      const n = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
-      return n - Math.floor(n);
-    };
     const fx = x - ix, fy = y - iy;
     const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
-    const a = hash(ix, iy), b = hash(ix + 1, iy), c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+    const a = hash2(ix, iy), b = hash2(ix + 1, iy), c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
     return a * (1 - u) * (1 - v) + b * u * (1 - v) + c * (1 - u) * v + d * u * v;
   }
   function diskColor(heat, intensity) {
@@ -436,7 +491,8 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     const size = 0.02 + random() * 0.025;
     const height = (random() - 0.5) * (0.045 + cloud * 0.055);
     const intensity = (0.55 + cloud * 0.85) * (0.75 + random() * 0.35);
-    voxel(radius, angle, height, size, ...diskColor(heat, intensity), 0);
+    const omega = 0.065 + 0.16 / Math.pow(radius, 1.5);
+    instances.push(radius, angle, height, size, intensity * 1.65, intensity * (0.25 + heat * 1.05), intensity * (0.04 + heat * 0.8), omega);
   }
   const diskCount = instances.length / 8;
   const mergeRadius = Math.hypot(-1.5, 1.5);
@@ -497,6 +553,8 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     { center: [-11, 3, -12], color: [0.045, 0.1, 0.13], tilt: -0.8, length: 4.8 },
     { center: [4, -5.8, -9], color: [0.085, 0.035, 0.09], tilt: 0.4, length: 3.5 }
   ]) {
+    const ct = Math.cos(cloud.tilt), st = Math.sin(cloud.tilt);
+    const [cr, cg, cb] = cloud.color, [cx, cy, cz] = cloud.center;
     for (let i = 0;i < 3800; i++) {
       const u = random() * 2 - 1, angle = random() * Math.PI * 2;
       const width = 0.45 + noise(u * 3 + 8, 2) * 0.9;
@@ -506,9 +564,9 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       if (density < 0.36)
         continue;
       const light = (1 - u * u) * (1 - r / width * 0.65) * density * 1.7;
-      const rx = x * Math.cos(cloud.tilt) - y * Math.sin(cloud.tilt);
-      const ry = x * Math.sin(cloud.tilt) + y * Math.cos(cloud.tilt);
-      voxel(cloud.center[0] + Math.round(rx / 0.12) * 0.12, cloud.center[1] + Math.round(ry / 0.12) * 0.12, cloud.center[2] + Math.round(z / 0.12) * 0.12, 0.1 + random() * 0.1, ...cloud.color.map((c) => c * light), 6);
+      const rx = x * ct - y * st;
+      const ry = x * st + y * ct;
+      voxel(cx + Math.round(rx / 0.12) * 0.12, cy + Math.round(ry / 0.12) * 0.12, cz + Math.round(z / 0.12) * 0.12, 0.1 + random() * 0.1, cr * light, cg * light, cb * light, 6);
     }
   }
   const lensedCount = instances.length / 8 - diskCount - starCount;
@@ -541,9 +599,10 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   const surfaceVAO = voxelVAO(buffer(surface));
   buffer(surfaceMotion);
   attribute(4, 4, 16, 0, 1);
+  const streamCount = stream.length / 8;
   const streamBuffer = buffer(stream);
-  const initialState = new Float32Array(stream.length / 8 * 12);
-  for (let i = 0;i < stream.length / 8; i++) {
+  const initialState = new Float32Array(streamCount * 12);
+  for (let i = 0;i < streamCount; i++) {
     initialState[i * 12 + 3] = stream[i * 8];
     initialState[i * 12 + 8] = 1;
   }
@@ -577,17 +636,23 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   const feedback = gl.createTransformFeedback();
   let streamState = 0;
   let hasEjecta = false;
+  let simActive = false;
+  let simSyncedElapsed = 0;
+  let lastStrokeElapsed = -100;
+  let ejectaIdleFrames = 0;
+  let ejectaQuery = null;
   const sphere = [], sphereIndices = [];
-  function spherePoint(lat, lon) {
-    return [Math.sin(lat) * Math.cos(lon), Math.cos(lat), Math.sin(lat) * Math.sin(lon)];
-  }
-  for (let y = 0;y <= 48; y++)
-    for (let x = 0;x <= 96; x++) {
-      sphere.push(...spherePoint(y / 48 * Math.PI, x / 96 * Math.PI * 2));
+  const sphereLat = 24, sphereLon = 48;
+  for (let y = 0;y <= sphereLat; y++) {
+    const lat = y / sphereLat * Math.PI, sLat = Math.sin(lat), cLat = Math.cos(lat);
+    for (let x = 0;x <= sphereLon; x++) {
+      const lon = x / sphereLon * Math.PI * 2;
+      sphere.push(sLat * Math.cos(lon), cLat, sLat * Math.sin(lon));
     }
-  for (let y = 0;y < 48; y++)
-    for (let x = 0;x < 96; x++) {
-      const a = y * 97 + x, b = a + 97;
+  }
+  for (let y = 0;y < sphereLat; y++)
+    for (let x = 0;x < sphereLon; x++) {
+      const a = y * (sphereLon + 1) + x, b = a + sphereLon + 1;
       sphereIndices.push(a, b + 1, b, a, a + 1, b + 1);
     }
   const sphereVAO = gl.createVertexArray();
@@ -615,15 +680,6 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   let bgCacheValid = false;
   const previousVP = new Float32Array(16);
-  const backgroundCopy = program(`#version 300 es
-    precision highp float;
-    out vec2 uv;
-    void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,1.,1.);}`, `#version 300 es
-    precision highp float;
-    in vec2 uv;
-    uniform sampler2D image;
-    out vec4 color;
-    void main(){color=vec4(texture(image,uv).rgb,1.);}`);
   const bloomTargets = [0, 1].map(() => {
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -633,7 +689,8 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return { texture, framebuffer: gl.createFramebuffer() };
   });
-  let bloomWidth, bloomHeight;
+  const focalY = 1 / Math.tan(38 * Math.PI / 360);
+  let bloomWidth, bloomHeight, cachedViewportHeight = 1, starScale = 0;
   function resize() {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -654,6 +711,10 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       throw new Error("Incomplete background framebuffer");
     bgCacheValid = false;
     previousVP.fill(0);
+    cachedViewportHeight = Math.max(1, Math.min(canvas.height, canvas.clientHeight || innerHeight));
+    starScale = 2.5 / (focalY * cachedViewportHeight);
+    gl.useProgram(backdrop.program);
+    gl.uniform1f(backdrop.starScale, starScale);
     bloomWidth = Math.max(1, Math.round(canvas.width / 4));
     bloomHeight = Math.max(1, Math.round(canvas.height / 4));
     for (const target of bloomTargets) {
@@ -665,28 +726,39 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         throw new Error("Incomplete bloom framebuffer");
     }
   }
-  function normalize(v) {
-    const length = Math.hypot(...v);
-    return v.map((x) => x / length);
-  }
-  function cross(a, b) {
-    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-  }
+  const viewMat = new Float32Array(16), projMat = new Float32Array(16), vpMat = new Float32Array(16);
+  const eyeVec = new Float32Array(3);
   function viewProjection(eye, aspect) {
-    const target = [-0.1, 0.8, 0.15];
-    const z = normalize(eye.map((v, i) => v - target[i]));
-    const right = normalize(cross([0, 1, 0], z));
-    const up = cross(z, right);
-    const landscapeRoll = Math.atan2(up[0] * 10 - up[1] * 2.25, right[0] * 10 - right[1] * 2.25);
+    const zx = eye[0] + 0.1, zy = eye[1] - 0.8, zz = eye[2] - 0.15;
+    const zLen = Math.hypot(zx, zy, zz);
+    const z0 = zx / zLen, z1 = zy / zLen, z2 = zz / zLen;
+    // right = normalize(cross([0, 1, 0], z)) = normalize([z2, 0, -z0])
+    const rLen = Math.hypot(z2, z0);
+    const r0 = z2 / rLen, r2 = -z0 / rLen;
+    // up = cross(z, right)
+    const u0 = z1 * r2, u1 = z2 * r0 - z0 * r2, u2 = -z1 * r0;
+    const landscapeRoll = Math.atan2(u0 * 10 - u1 * 2.25, r0 * 10);
     const portrait = Math.max(0, Math.min(1, (1 - aspect) / 0.5));
     const roll = landscapeRoll * (1 - portrait) + 0.72 * portrait;
-    const x = right.map((v, i) => v * Math.cos(roll) + up[i] * Math.sin(roll));
-    const y = up.map((v, i) => v * Math.cos(roll) - right[i] * Math.sin(roll));
-    const dot = (v) => -v.reduce((sum, n, i) => sum + n * eye[i], 0);
-    const view = [x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, dot(x), dot(y), dot(z), 1];
-    const f = 1 / Math.tan(38 * Math.PI / 360), near = 0.1, far = 100;
-    const projection = [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
-    return multiply(projection, view);
+    const cr = Math.cos(roll), sr = Math.sin(roll);
+    const x0 = r0 * cr + u0 * sr, x1 = u1 * sr, x2 = r2 * cr + u2 * sr;
+    const y0 = u0 * cr - r0 * sr, y1 = u1 * cr, y2 = u2 * cr - r2 * sr;
+    const ex = eye[0], ey = eye[1], ez = eye[2];
+    viewMat[0] = x0; viewMat[1] = y0; viewMat[2] = z0; viewMat[3] = 0;
+    viewMat[4] = x1; viewMat[5] = y1; viewMat[6] = z1; viewMat[7] = 0;
+    viewMat[8] = x2; viewMat[9] = y2; viewMat[10] = z2; viewMat[11] = 0;
+    viewMat[12] = -(x0 * ex + x1 * ey + x2 * ez);
+    viewMat[13] = -(y0 * ex + y1 * ey + y2 * ez);
+    viewMat[14] = -(z0 * ex + z1 * ey + z2 * ez);
+    viewMat[15] = 1;
+    const near = 0.1, far = 100;
+    projMat.fill(0);
+    projMat[0] = focalY / aspect;
+    projMat[5] = focalY;
+    projMat[10] = (far + near) / (near - far);
+    projMat[11] = -1;
+    projMat[14] = 2 * far * near / (near - far);
+    return multiply(projMat, viewMat, vpMat);
   }
   let elapsed = 0;
   const pointer = [0, 0], smoothPointer = [0, 0];
@@ -722,12 +794,12 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     pointer.fill(0);
     lastPointer = null;
   }
-  function drawVoxels(shader, vao, count, vp, eye) {
+  function drawVoxels(shader, vao, count, vp, eye, phaseOffset = 0) {
     gl.useProgram(shader.program);
     gl.uniformMatrix4fv(shader.vp, false, vp);
-    gl.uniform1f(shader.time, elapsed);
+    if (shader.time !== null) gl.uniform1f(shader.time, elapsed);
     gl.uniform3fv(shader.eye, eye);
-    gl.uniform1f(shader.viewportHeight, Math.min(canvas.height, canvas.clientHeight));
+    if (shader.phaseOffset !== null) gl.uniform1f(shader.phaseOffset, phaseOffset);
     gl.bindVertexArray(vao);
     gl.drawElementsInstanced(gl.TRIANGLES, cubeIndices.length, gl.UNSIGNED_SHORT, 0, count);
   }
@@ -735,70 +807,119 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     dt = Math.min(dt, 0.05);
     elapsed += dt;
     if (animated)
-      for (let i = 0;i < 2; i++)
-        smoothPointer[i] += (pointer[i] - smoothPointer[i]) * 0.06;
+      for (let i = 0;i < 2; i++) {
+        const diff = pointer[i] - smoothPointer[i];
+        smoothPointer[i] = Math.abs(diff) < 1e-4 ? pointer[i] : smoothPointer[i] + diff * 0.06;
+      }
     const aspect = canvas.width / canvas.height;
     const distance = Math.max(17.8, 24 / aspect);
-    const eye = [-0.1 + smoothPointer[0] * 2.4, 0.8 + distance * 0.38 + smoothPointer[1] * 1.6, 0.15 + distance * 0.925];
-    const vp = viewProjection(eye, aspect);
+    eyeVec[0] = -0.1 + smoothPointer[0] * 2.4;
+    eyeVec[1] = 0.8 + distance * 0.38 + smoothPointer[1] * 1.6;
+    eyeVec[2] = 0.15 + distance * 0.925;
+    const vp = viewProjection(eyeVec, aspect);
     if (dt > 0) {
-      if (strokes.length > 0)
+      const strokeCount = strokes.length;
+      if (strokeCount > 0) {
         hasEjecta = true;
-      for (let i = 0;i < strokes.length; i++) {
-        const { from, to, dt } = strokes[i];
-        strokeData.set([from.x, from.y, to.x, to.y], i * 4);
-        strokeSpeeds.set([(to.x - from.x) / dt, (to.y - from.y) / dt, dt], i * 3);
+        simActive = true;
+        lastStrokeElapsed = elapsed;
+        ejectaIdleFrames = 0;
+        for (let i = 0;i < strokeCount; i++) {
+          const { from, to, dt: sdt } = strokes[i];
+          const o4 = i * 4, o3 = i * 3;
+          strokeData[o4] = from.x;
+          strokeData[o4 + 1] = from.y;
+          strokeData[o4 + 2] = to.x;
+          strokeData[o4 + 3] = to.y;
+          strokeSpeeds[o3] = (to.x - from.x) / sdt;
+          strokeSpeeds[o3 + 1] = (to.y - from.y) / sdt;
+          strokeSpeeds[o3 + 2] = sdt;
+        }
+      } else if (hasEjecta) {
+        ejectaIdleFrames++;
       }
-      gl.useProgram(simulation);
-      gl.uniformMatrix4fv(simulationUniforms.vp, false, vp);
-      gl.uniform1f(simulationUniforms.time, elapsed);
-      gl.uniform1f(simulationUniforms.dt, dt);
-      gl.uniform2f(simulationUniforms.viewport, innerWidth, innerHeight);
-      gl.uniform1i(simulationUniforms.strokeCount, strokes.length);
-      gl.uniform4fv(simulationUniforms.strokes, strokeData);
-      gl.uniform3fv(simulationUniforms.strokeSpeeds, strokeSpeeds);
-      gl.bindVertexArray(simulationVAOs[streamState]);
-      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, feedback);
-      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, streamStates[1 - streamState]);
-      gl.enable(gl.RASTERIZER_DISCARD);
-      gl.beginTransformFeedback(gl.POINTS);
-      gl.drawArrays(gl.POINTS, 0, stream.length / 8);
-      gl.endTransformFeedback();
-      gl.disable(gl.RASTERIZER_DISCARD);
-      gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
-      gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
-      streamState = 1 - streamState;
+      // Once undisturbed for a full stream cycle (1/0.065 ≈ 15.4s) with no ejecta, pause TF simulation.
+      if (simActive && !hasEjecta && elapsed - lastStrokeElapsed > 16)
+        simActive = false;
+      if (simActive) {
+        const catchup = (elapsed - dt - simSyncedElapsed) * 0.065;
+        gl.useProgram(simulation);
+        gl.uniformMatrix4fv(simulationUniforms.vp, false, vp);
+        gl.uniform1f(simulationUniforms.time, elapsed);
+        gl.uniform1f(simulationUniforms.dt, dt);
+        gl.uniform1f(simulationUniforms.phaseOffset, catchup);
+        gl.uniform2f(simulationUniforms.viewport, innerWidth, innerHeight);
+        gl.uniform1i(simulationUniforms.strokeCount, strokeCount);
+        if (strokeCount > 0) {
+          gl.uniform4fv(simulationUniforms.strokes, strokeData);
+          gl.uniform3fv(simulationUniforms.strokeSpeeds, strokeSpeeds);
+        }
+        gl.bindVertexArray(simulationVAOs[streamState]);
+        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, feedback);
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, streamStates[1 - streamState]);
+        gl.enable(gl.RASTERIZER_DISCARD);
+        gl.beginTransformFeedback(gl.POINTS);
+        gl.drawArrays(gl.POINTS, 0, streamCount);
+        gl.endTransformFeedback();
+        gl.disable(gl.RASTERIZER_DISCARD);
+        gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+        gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+        streamState = 1 - streamState;
+        simSyncedElapsed = elapsed;
+      }
       strokes.length = 0;
     }
+    const streamPhaseOffset = (elapsed - simSyncedElapsed) * 0.065;
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.enable(gl.DEPTH_TEST);
     gl.clearColor(0.0015, 0.0018, 0.0035, 1);
-    const sameView = vp.every((value, i) => value === previousVP[i]);
+    let sameView = true;
+    for (let i = 0;i < 16; i++) {
+      if (vp[i] !== previousVP[i]) {
+        sameView = false;
+        break;
+      }
+    }
     previousVP.set(vp);
     if (!sameView)
       bgCacheValid = false;
     if (sameView && !bgCacheValid) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, backgroundFramebuffer);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      drawVoxels(backdrop, backgroundVAO, background.length / 8, vp, eye);
+      drawVoxels(backdrop, backgroundVAO, background.length / 8, vp, eyeVec);
       bgCacheValid = true;
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.useProgram(shadow);
     gl.uniformMatrix4fv(uniforms.shadowVP, false, vp);
-    gl.uniform3fv(uniforms.eye, eye);
+    gl.uniform3fv(uniforms.eye, eyeVec);
     gl.bindVertexArray(sphereVAO);
     gl.enable(gl.CULL_FACE);
     gl.drawElements(gl.TRIANGLES, sphereIndices.length, gl.UNSIGNED_SHORT, 0);
     gl.disable(gl.CULL_FACE);
-    drawVoxels(diskVoxels, diskVAO, diskCount, vp, eye);
-    drawVoxels(starVoxels, starVAO, starCount, vp, eye);
-    drawVoxels(surfaceVoxels, surfaceVAO, surface.length / 8, vp, eye);
-    drawVoxels(lensedVoxels, lensedVAO, lensedCount, vp, eye);
-    drawVoxels(voxels, streamVAOs[streamState], stream.length / 8, vp, eye);
-    if (hasEjecta)
-      drawVoxels(ejectaVoxels, streamVAOs[streamState], stream.length / 8, vp, eye);
+    drawVoxels(diskVoxels, diskVAO, diskCount, vp, eyeVec);
+    drawVoxels(starVoxels, starVAO, starCount, vp, eyeVec);
+    drawVoxels(surfaceVoxels, surfaceVAO, surface.length / 8, vp, eyeVec);
+    drawVoxels(lensedVoxels, lensedVAO, lensedCount, vp, eyeVec);
+    drawVoxels(voxels, streamVAOs[streamState], streamCount, vp, eyeVec, streamPhaseOffset);
+    if (ejectaQuery && gl.getQueryParameter(ejectaQuery, gl.QUERY_RESULT_AVAILABLE)) {
+      const anyVisible = gl.getQueryParameter(ejectaQuery, gl.QUERY_RESULT);
+      gl.deleteQuery(ejectaQuery);
+      ejectaQuery = null;
+      if (!anyVisible && ejectaIdleFrames >= 20)
+        hasEjecta = false;
+    }
+    if (hasEjecta) {
+      const startQuery = !ejectaQuery && ejectaIdleFrames >= 20 && ejectaIdleFrames % 15 === 5;
+      if (startQuery) {
+        ejectaQuery = gl.createQuery();
+        gl.beginQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE, ejectaQuery);
+      }
+      drawVoxels(ejectaVoxels, streamVAOs[streamState], streamCount, vp, eyeVec);
+      if (startQuery)
+        gl.endQuery(gl.ANY_SAMPLES_PASSED_CONSERVATIVE);
+    }
     if (sameView && bgCacheValid) {
       gl.depthFunc(gl.EQUAL);
       gl.depthMask(false);
@@ -810,28 +931,32 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       gl.depthMask(true);
       gl.depthFunc(gl.LESS);
     } else {
-      drawVoxels(backdrop, backgroundVAO, background.length / 8, vp, eye);
+      drawVoxels(backdrop, backgroundVAO, background.length / 8, vp, eyeVec);
     }
     gl.disable(gl.DEPTH_TEST);
     gl.bindVertexArray(screenVAO);
     gl.activeTexture(gl.TEXTURE0);
     gl.viewport(0, 0, bloomWidth, bloomHeight);
-    for (let i = 0;i < 2; i++) {
-      gl.useProgram(blur[i]);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, bloomTargets[i].framebuffer);
-      gl.bindTexture(gl.TEXTURE_2D, i === 0 ? texture : bloomTargets[0].texture);
-      gl.uniform2f(uniforms.direction[i], i === 0 ? 1.5 / bloomWidth : 0, i === 1 ? 1.5 / bloomHeight : 0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
+    gl.useProgram(blur[0]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomTargets[0].framebuffer);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform2f(uniforms.direction[0], 1.5 / bloomWidth, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.useProgram(blur[1]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomTargets[1].framebuffer);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTargets[0].texture);
+    gl.uniform2f(uniforms.direction[1], 0, 1 / bloomHeight);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.useProgram(composite);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, bloomTargets[1].texture);
-    const starCenter = [-4.7, 1.8, 0, 1];
-    const clip = [0, 0, 0, 0].map((_, row) => starCenter.reduce((sum, v, col) => sum + vp[col * 4 + row] * v, 0));
-    gl.uniform3f(uniforms.star, clip[0] / clip[3] * 0.5 + 0.5, clip[1] / clip[3] * 0.5 + 0.5, 2.65 / Math.tan(38 * Math.PI / 360) / clip[3] * canvas.height * 0.5);
+    const cx = -4.7 * vp[0] + 1.8 * vp[4] + vp[12];
+    const cy = -4.7 * vp[1] + 1.8 * vp[5] + vp[13];
+    const cw = -4.7 * vp[3] + 1.8 * vp[7] + vp[15];
+    gl.uniform3f(uniforms.star, cx / cw * 0.5 + 0.5, cy / cw * 0.5 + 0.5, 2.65 * focalY / cw * canvas.height * 0.5);
     gl.uniform2f(uniforms.resolution, canvas.width, canvas.height);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
@@ -847,12 +972,12 @@ function createSpaceScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
 }
 
 // The beach caches static color/depth and evaluates waves once per water column.
-function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, cubeIndexBuffer: indexBuffer, cubeIndices: indices, multiply }) {
+function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cubeBuffer, cubeIndexBuffer: indexBuffer, cubeIndices: indices, multiply }) {
   const lighting = `
     float hash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
     vec3 shade() {
       vec3 moonLight=eye+(moonPosition+vec3(20.,28.,0.)-eye)*2.9;
-      vec3 towardMoon=normalize(moonLight-world);
+      vec3 towardMoon=normalize(moonLight-center);
       float moonVisible=smoothstep(-52.,-8.,moonPosition.y);
       float light=max(dot(face,towardMoon),0.)*moonVisible;
       float ambient=.11+.25*moonVisibility;
@@ -861,27 +986,11 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         float wet=1.-smoothstep(.1,.65,center.y);
         c*=mix(1.,.48,wet);
         c+=albedo*.12*max(face.z,0.);
-        float pathX=eye.x+(world.z-eye.z)*(moonLight.x-eye.x)/(moonLight.z-eye.z);
-        float path=exp(-pow((world.x-pathX)/2.3,2.));
+        float pathX=eye.x+(center.z-eye.z)*(moonLight.x-eye.x)/(moonLight.z-eye.z);
+        float path=exp(-pow((center.x-pathX)/2.3,2.));
         c+=vec3(.026,.038,.052)*path*wet*max(face.y,0.)*moonVisible;
         // A soft foreground band shares the sky bounce without a large exposure swing.
         c*=mix(1.,.70+ambient,smoothstep(-.5,3.5,center.z));
-      }
-      if(kind==1.) {
-        float distance=eye.z-world.z;
-        float pathX=eye.x+(center.z-eye.z)*(moonLight.x-eye.x)/(moonLight.z-eye.z);
-        float path=exp(-pow((center.x-pathX)/(.9+distance*.038),2.));
-        float viewElevation=normalize(eye-world).y;
-        path*=moonVisible*(.18+.82*exp(-pow((viewElevation-towardMoon.y)/.14,2.)));
-        float grain=.55+.45*hash(center.xz);
-        float top=max(face.y,0.);
-        c=albedo*(.16+.27*top+.12*light);
-        float glint=smoothstep(.15,.55,center.y)*grain;
-        c+=vec3(.23,.29,.34)*path*(.08+glint)*(.12+.88*top);
-        c+=vec3(.006,.002,.010)*smoothstep(0.,100.,world.x)*exp(-distance*.002);
-        c=mix(c,vec3(.009,.019,.032),1.-exp(-distance*.002));
-        c+=vec3(.045,.060,.075)*exp(-pow((distance-1800.)/140.,2.))*(.20+.80*path);
-        c*=1.25;
       }
       if(kind==2.) {
         // A few ragged patches on upward faces, anchored before responsive framing.
@@ -894,11 +1003,11 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         vec3 stone=mix(albedo,vec3(.11,.16,.065)*(.8+.4*hash(ground)),grass);
         float diffuse=max(dot(face,towardMoon),0.);
         // Reflected moonlight scatters up from the beach, fading with world height.
-        float beachBounce=exp(-max(world.y,0.)*.22);
+        float beachBounce=exp(-max(center.y,0.)*.22);
         // Soften the lighting increase above the resting moon's visibility.
         float cliffVisibility=moonVisibility-.30*max(moonVisibility-.40,0.);
         c=stone*(.11+.08*max(face.y,0.)+cliffVisibility*(beachBounce*(.25+.24*max(face.y,0.))+.58*diffuse));
-        c*=1.30*(.60+.40*smoothstep(-9.,-4.,world.z));
+        c*=1.30*(.60+.40*smoothstep(-9.,-4.,center.z));
       }
       if(kind==3.) {
         vec3 n=normalize((center-moonPosition)/vec3(1.,1.,.22));
@@ -935,14 +1044,14 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     uniform vec3 moonPosition;
     uniform float moonVisibility;
     uniform float framing;
-    uniform float viewportHeight;
+    uniform float starScale;
     uniform highp sampler2D obstacles;
     out vec3 world;
-    out vec3 face;
+    flat out vec3 face;
     out vec3 local;
-    out vec3 albedo;
-    out vec3 litColor;
+    flat out vec3 litColor;
     flat out vec3 center;
+    vec3 albedo;
     const float kind=${type}.;
     const bool simulate=${simulation};
     out vec4 waterShape;
@@ -1012,9 +1121,43 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
           +wet*(.52+.42*exp(-pow((washShore-runup)/.60,2.)))
           +.85*exp(-pow(rock.z/.4,2.))*smoothstep(-.08,.28,h)*(1.-coast);
         if(coast>=1.) foam*=smoothstep(0.,.12,rock.z);
+        waterShape=vec4(p,dimensions.y);
+        waterSurface=vec3(foam,coast,visible ? 1. : 0.);
+        if(visible) {
+          center=vec3(p.x,p.y+dimensions.y*data.w*.5,p.z);
+          albedo=tint.rgb;
+          // Evaluate shared view/moon/fog terms once per column, then shade the 3 visible faces.
+          vec3 moonLight=eye+(moonPosition+vec3(20.,28.,0.)-eye)*2.9;
+          vec3 towardMoon=normalize(moonLight-center);
+          float moonVisible=smoothstep(-52.,-8.,moonPosition.y);
+          float distance=eye.z-center.z;
+          float pathX=eye.x+(center.z-eye.z)*(moonLight.x-eye.x)/(moonLight.z-eye.z);
+          float path=exp(-pow((center.x-pathX)/(.9+distance*.038),2.));
+          float viewElevation=normalize(eye-center).y;
+          path*=moonVisible*(.18+.82*exp(-pow((viewElevation-towardMoon.y)/.14,2.)));
+          float grain=.55+.45*hash(center.xz);
+          float glint=smoothstep(.15,.55,center.y)*grain;
+          vec3 glintColor=vec3(.23,.29,.34)*path*(.08+glint);
+          float expDist=exp(-distance*.002);
+          vec3 eastGlow=vec3(.006,.002,.010)*smoothstep(0.,100.,center.x)*expDist;
+          float fog=1.-expDist;
+          vec3 horizonRim=vec3(.045,.060,.075)*exp(-pow((distance-1800.)/140.,2.))*(.20+.80*path);
+          vec3 fogColor=vec3(.009,.019,.032);
+          float lTop=max(towardMoon.y,0.)*moonVisible;
+          float lSide=max(p.x<0. ? towardMoon.x : -towardMoon.x,0.)*moonVisible;
+          float lFront=max(towardMoon.z,0.)*moonVisible;
+          vec3 baseSide=albedo*.16+glintColor*.12+eastGlow;
+          waterTop=(mix(albedo*(.43+.12*lTop)+glintColor+eastGlow,fogColor,fog)+horizonRim)*1.25;
+          waterSide=(mix(baseSide+albedo*(.12*lSide),fogColor,fog)+horizonRim)*1.25;
+          waterFront=(mix(baseSide+albedo*(.12*lFront),fogColor,fog)+horizonRim)*1.25;
+        } else {
+          waterTop=vec3(0.);
+          waterSide=vec3(0.);
+          waterFront=vec3(0.);
+        }
+        gl_Position=vec4(0.);
+        return;
       }
-      waterShape=vec4(p,dimensions.y);
-      waterSurface=vec3(foam,coast,visible ? 1. : 0.);
       if(kind==1.&&!simulate) {
         p=waterShapeIn.xyz; dimensions.y=waterShapeIn.w;
         foam=waterSurfaceIn.x; coast=waterSurfaceIn.y; visible=waterSurfaceIn.z>.5;
@@ -1038,8 +1181,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       if(kind==5.) {
         // Preserve the voxel shape while preventing subpixel stars on small displays.
         float depth=(vp*vec4(p,1.)).w;
-        float projection=length(vec3(vp[0][1],vp[1][1],vp[2][1]));
-        dimensions*=max(1.,2.5*depth/(projection*viewportHeight*data.w));
+        dimensions*=max(1.,depth*starScale/data.w);
       }
       // Mirror three faces toward the camera instead of submitting hidden faces.
       vec3 sides=step(vec3(0.),eye-p)*2.-1.;
@@ -1047,27 +1189,19 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       face=normal*sides;
       local=position;
       albedo=tint.rgb;
-      if(kind==1.&&!simulate) litColor=normal.y>.5 ? waterTopIn : normal.z>.5 ? waterFrontIn : waterSideIn;
+      if(kind==1.) litColor=normal.y>.5 ? waterTopIn : normal.z>.5 ? waterFrontIn : waterSideIn;
       else litColor=shade();
-      if(simulate) {
-        world=center;
-        face=vec3(0.,1.,0.); waterTop=shade();
-        face=vec3(p.x<0. ? 1. : -1.,0.,0.); waterSide=shade();
-        face=vec3(0.,0.,1.); waterFront=shade();
-      }
       gl_Position=visible ? vp*vec4(world,1.) : vec4(2.,2.,2.,1.);
       // Push celestial depth beyond the sea without changing angular size or cube relief.
       if(kind==3.) gl_Position=vp*vec4(eye+(world-eye)*2.9,1.);
       if(kind==5.) gl_Position.z=gl_Position.w*.9999999;
-      if(simulate) gl_Position=vec4(0.);
     }`;
   const fragment = (type, opaque = false) => `#version 300 es
     precision highp float;
     in vec3 world;
-    in vec3 face;
+    flat in vec3 face;
     in vec3 local;
-    in vec3 albedo;
-    in vec3 litColor;
+    flat in vec3 litColor;
     flat in vec3 center;
     const float kind=${type}.;
     flat in float foam;
@@ -1079,18 +1213,20 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     void main() {
       vec3 c=litColor;
       if(kind==1.) {
-        float top=max(face.y,0.);
-        float lace=.5+.25*sin(center.x*2.1+center.z*3.2)+.25*sin(center.x*5.3-center.z*1.3);
-        float bubbles=hash(floor(world.xz/.06));
-        float coverage=foam*(.60+.40*lace);
-        vec3 whitewater=vec3(.18,.23,.27)*(.65+.35*top);
-        if(coast>=1.) {
-          // On the sand, draw only foam flecks. Their gaps expose sand, not blue water.
-          ${opaque ? "" : "if(coverage<.08+bubbles*.55) discard;"}
-          c=whitewater*(.45+.55*smoothstep(0.,.75,foam));
-        } else {
-          float froth=smoothstep(.12,.70,coverage-.15*bubbles);
-          c=mix(c,whitewater,froth);
+        if(coast>=1. || foam>.001) {
+          float top=max(face.y,0.);
+          float lace=.5+.25*sin(center.x*2.1+center.z*3.2)+.25*sin(center.x*5.3-center.z*1.3);
+          float bubbles=hash(floor(world.xz/.06));
+          float coverage=foam*(.60+.40*lace);
+          vec3 whitewater=vec3(.18,.23,.27)*(.65+.35*top);
+          if(coast>=1.) {
+            // On the sand, draw only foam flecks. Their gaps expose sand, not blue water.
+            ${opaque ? "" : "if(coverage<.08+bubbles*.55) discard;"}
+            c=whitewater*(.45+.55*smoothstep(0.,.75,foam));
+          } else {
+            float froth=smoothstep(.12,.70,coverage-.15*bubbles);
+            c=mix(c,whitewater,froth);
+          }
         }
       }
       if(kind==3.) {
@@ -1106,7 +1242,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     out vec2 uv;
     void main() {
       vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
-      uv=p; gl_Position=vec4(p*2.-1.,1.,1.);
+      uv=p; gl_Position=vec4(p*2.-1.,0.,1.);
     }`;
   const skyFragment = `#version 300 es
     precision highp float;
@@ -1128,19 +1264,42 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       c*=1.-.22*length((uv-.5)*vec2(1.,.8));
       color=vec4(pow(c,vec3(.86)),1.);
     }`;
-  function material(type, opaque = false) {
-    const shader = program(vertex(type), fragment(type, opaque));
-    const uniforms = Object.fromEntries(["vp", "time", "moonPosition", "moonVisibility", "eye", "framing", "viewportHeight", "obstacles"].map((n) => [n, gl.getUniformLocation(shader, n)]));
-    return { shader, uniforms };
-  }
-  const materials = Array.from({ length: 7 }, (_, type) => material(type, type === 1));
-  const waveProgram = program(vertex(1, true), `#version 300 es
+  const restoreFragment = `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    uniform sampler2D staticColor;
+    uniform sampler2D staticDepth;
+    out vec4 color;
+    void main() {
+      color=texture(staticColor,uv);
+      gl_FragDepth=texture(staticDepth,uv).r;
+    }`;
+  const uniformNames = ["vp", "time", "moonPosition", "moonVisibility", "eye", "framing", "starScale", "obstacles"];
+  const programSpecs = [];
+  for (let type = 0;type < 7; type++)
+    programSpecs.push([vertex(type), fragment(type, type === 1)]);
+  programSpecs.push([vertex(1), fragment(1, false)]);
+  programSpecs.push([vertex(1, true), `#version 300 es
     precision highp float;
     out vec4 color;
-    void main() { color=vec4(0.); }`, ["waterShape", "waterSurface", "waterTop", "waterSide", "waterFront"]);
+    void main() { color=vec4(0.); }`, ["waterShape", "waterSurface", "waterTop", "waterSide", "waterFront"]]);
+  programSpecs.push([screenVertex, skyFragment]);
+  programSpecs.push([screenVertex, restoreFragment]);
+  const compiled = compilePrograms(programSpecs);
+  const wrapMaterial = (shader) => ({
+    shader,
+    uniforms: Object.fromEntries(uniformNames.map((n) => [n, gl.getUniformLocation(shader, n)]))
+  });
+  const materials = compiled.slice(0, 7).map(wrapMaterial);
+  const washMaterial = wrapMaterial(compiled[7]);
+  const waveProgram = compiled[8];
   const waveUniforms = Object.fromEntries(["time", "moonPosition", "eye"].map((n) => [n, gl.getUniformLocation(waveProgram, n)]));
-  const sky = program(screenVertex, skyFragment);
+  const sky = compiled[9];
   const skyUniforms = Object.fromEntries(["moonScreen", "aspect", "horizon"].map((n) => [n, gl.getUniformLocation(sky, n)]));
+  const restoreProgram = compiled[10];
+  gl.useProgram(restoreProgram);
+  gl.uniform1i(gl.getUniformLocation(restoreProgram, "staticColor"), 1);
+  gl.uniform1i(gl.getUniformLocation(restoreProgram, "staticDepth"), 2);
   let seed = 9731;
   function random() {
     seed = Math.imul(seed, 1664525) + 1013904223 >>> 0;
@@ -1161,28 +1320,75 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     const slope = inland < 5 ? inland * 0.13 : 0.65 + (inland - 5) * 0.055;
     return Math.floor((-0.28 + slope + (dunes + ripples + (grain - Math.floor(grain) - 0.5) * 0.06) * dry) / 0.05) * 0.05;
   }
-  const instances = [];
-  function block(x, y, z, size, color, kind, sx = 1, sy = 1, sz = 1) {
-    instances.push(x, y, z, size, ...color, kind, sx, sy, sz);
+  // Growable typed array builder to avoid millions of boxed Array elements & temporary slices.
+  function createFloatBuf(initialCap) {
+    let buf = new Float32Array(initialCap), len = 0;
+    return {
+      get length() { return len; },
+      get data() { return buf; },
+      reset() { len = 0; },
+      ensure(extra) {
+        if (len + extra <= buf.length) return;
+        let cap = buf.length;
+        while (cap < len + extra) cap *= 2;
+        const next = new Float32Array(cap);
+        next.set(buf.subarray(0, len));
+        buf = next;
+      },
+      push11(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
+        if (len + 11 > buf.length) this.ensure(11);
+        buf[len] = a0; buf[len + 1] = a1; buf[len + 2] = a2; buf[len + 3] = a3;
+        buf[len + 4] = a4; buf[len + 5] = a5; buf[len + 6] = a6; buf[len + 7] = a7;
+        buf[len + 8] = a8; buf[len + 9] = a9; buf[len + 10] = a10;
+        len += 11;
+      },
+      push14(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) {
+        if (len + 14 > buf.length) this.ensure(14);
+        buf[len] = a0; buf[len + 1] = a1; buf[len + 2] = a2; buf[len + 3] = a3;
+        buf[len + 4] = a4; buf[len + 5] = a5; buf[len + 6] = a6; buf[len + 7] = a7;
+        buf[len + 8] = a8; buf[len + 9] = a9; buf[len + 10] = a10; buf[len + 11] = a11;
+        buf[len + 12] = a12; buf[len + 13] = a13;
+        len += 14;
+      },
+      append(other) {
+        const n = other.length;
+        if (!n) return;
+        this.ensure(n);
+        buf.set(other.data.subarray(0, n), len);
+        len += n;
+      },
+      subarray() { return buf.subarray(0, len); }
+    };
   }
-  for (const [near, far, step] of [[27.74, 5.1, 0.24], [5, -10, 0.12], [-10.06, -14.2, 0.24]]) {
+  const instanceBuf = createFloatBuf(2900000);
+  function block(x, y, z, size, r, g, b, kind, sx = 1, sy = 1, sz = 1) {
+    instanceBuf.push11(x, y, z, size, r, g, b, kind, sx, sy, sz);
+  }
+  // Camera eye.z is at most 16, so sand at z > 16.46 is always behind the camera.
+  for (const [near, far, step] of [[16.46, 5.1, 0.24], [5, -10, 0.12], [-10.06, -14.2, 0.24]]) {
     for (let row = 0;near - row * step > far; row++)
       for (let xi = -36 / step;xi <= 36 / step; xi++) {
         const x = xi * step, z = near - row * step;
         const top = sandHeight(x, z);
         const shelter = Math.max(0, sandHeight(x - 0.48, z - 0.48) - top, sandHeight(x, z - step) - top);
         const v = (0.8 + relief(x * 0.4, z * 0.4) * 0.15 + random() * 0.28) * Math.exp(-shelter * 2.2);
-        block(x, top - 0.24, z, step, [0.106 * v, 0.105 * v, 0.101 * v], 0, 1.005, 0.48 / step, 1.005);
+        block(x, top - 0.24, z, step, 0.106 * v, 0.105 * v, 0.101 * v, 0, 1.005, 0.48 / step, 1.005);
       }
   }
   for (const [near, far, step] of [[5, -10, 0.12], [-10.06, -35, 0.24], [-35, -95, 0.8], [-95, -260, 2.4], [-260, -1800, 12]]) {
+    const sy = Math.max(1, 0.72 / step);
     for (let row = 0;near - row * step > far; row++) {
       const z = near - row * step;
       const width = 32 + Math.abs(z) * 1.08;
-      for (let xi = -Math.ceil(width / step);xi <= Math.ceil(width / step); xi++) {
+      const maxXi = Math.ceil(width / step);
+      const deep = z < -15;
+      for (let xi = -maxXi;xi <= maxXi; xi++) {
         const x = xi * step;
+        // Skip nearshore water blocks permanently inland (shore > 3.2).
+        if (!deep && z - shoreline(x) > 3.2)
+          continue;
         const v = 0.93 + random() * 0.14;
-        block(x, sandHeight(x, z), z, step, [0.019 * v, 0.047 * v, 0.076 * v], 1, 1, Math.max(1, 0.72 / step), 1);
+        block(x, deep ? -20 : sandHeight(x, z), z, step, 0.019 * v, 0.047 * v, 0.076 * v, 1, 1, sy, 1);
       }
     }
   }
@@ -1193,34 +1399,45 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       if (n < 0.4)
         continue;
       const x = xi * 0.24 + (n - 0.5) * 0.14;
-      block(x, shoreline(x), (i + n - 0.5) / 7, 0.07 + n * 0.08, [0.13, 0.18, 0.22], 6);
+      block(x, shoreline(x), (i + n - 0.5) / 7, 0.07 + n * 0.08, 0.13, 0.18, 0.22, 6);
     }
+  const cliffCols = new Uint16Array(110 * 66);
   for (const side of [-1, 1]) {
-    const columns = new Map;
+    cliffCols.fill(0);
     const size = 0.36;
     for (let zi = 0;zi < 110; zi++)
       for (let xi = 24;xi < 90; xi++) {
         const z = -14 + zi * size, x = xi * size;
         let mass = 0;
-        for (const [cx, cz, rx, rz, h] of [[25, 5, 14, 17, 18], [21, -3, 9, 10, 10.5], [13, -5, 4, 5, 1.5]]) {
-          const inside = Math.max(0, 1 - ((x - cx) / rx) ** 2 - ((z - cz) / rz) ** 2);
-          mass = Math.max(mass, Math.pow(inside, 0.85) * h);
-        }
+        let inside = Math.max(0, 1 - ((x - 25) / 14) ** 2 - ((z - 5) / 17) ** 2);
+        mass = Math.max(mass, Math.pow(inside, 0.85) * 18);
+        inside = Math.max(0, 1 - ((x - 21) / 9) ** 2 - ((z + 3) / 10) ** 2);
+        mass = Math.max(mass, Math.pow(inside, 0.85) * 10.5);
+        inside = Math.max(0, 1 - ((x - 13) / 4) ** 2 - ((z + 5) / 5) ** 2);
+        mass = Math.max(mass, Math.pow(inside, 0.85) * 1.5);
         const erosion = relief(x * 0.8, z * 0.7) * 1.5 + Math.sin(x * 1.5 + z * 0.4) * 0.65;
         const height = (mass + erosion * Math.min(1, mass / 2)) * (side === 1 ? 0.5 : 1);
         if (height > size)
-          columns.set(`${xi},${zi}`, Math.floor(height / size));
+          cliffCols[zi * 66 + (xi - 24)] = Math.floor(height / size);
       }
-    for (const [key, height] of columns) {
-      const [xi, zi] = key.split(",").map(Number), x = side * xi * size, z = -14 + zi * size;
-      const buried = Math.min(...[[xi - 1, zi], [xi + 1, zi], [xi, zi - 1], [xi, zi + 1]].map((p) => columns.get(p.join(",")) ?? 0));
-      for (let yi = Math.min(buried, height - 1);yi < height; yi++) {
-        const y = -0.2 + yi * size;
-        const exposure = 0.65 + 0.35 * Math.min(1, (yi - buried + 1) / 3);
-        const v = (0.8 + relief(z * 0.4, y * 0.5) * 0.18 + random() * 0.2) * exposure;
-        block(x + (random() - 0.5) * 0.035, y + (random() - 0.5) * 0.035, z + (random() - 0.5) * 0.035, size, [0.078 * v, 0.105 * v, 0.14 * v], 2, 1.1, 1.1, 1.1);
+    for (let zi = 0;zi < 110; zi++)
+      for (let ci = 0;ci < 66; ci++) {
+        const height = cliffCols[zi * 66 + ci];
+        if (!height)
+          continue;
+        const xi = ci + 24, x = side * xi * size, z = -14 + zi * size;
+        const leftH = ci > 0 ? cliffCols[zi * 66 + ci - 1] : 0;
+        const rightH = ci < 65 ? cliffCols[zi * 66 + ci + 1] : 0;
+        const backH = zi > 0 ? cliffCols[(zi - 1) * 66 + ci] : 0;
+        const frontH = zi < 109 ? cliffCols[(zi + 1) * 66 + ci] : 0;
+        const buried = Math.min(leftH, rightH, backH, frontH);
+        for (let yi = Math.min(buried, height - 1);yi < height; yi++) {
+          const y = -0.2 + yi * size;
+          const exposure = 0.65 + 0.35 * Math.min(1, (yi - buried + 1) / 3);
+          const v = (0.8 + relief(z * 0.4, y * 0.5) * 0.18 + random() * 0.2) * exposure;
+          block(x + (random() - 0.5) * 0.035, y + (random() - 0.5) * 0.035, z + (random() - 0.5) * 0.035, size, 0.078 * v, 0.105 * v, 0.14 * v, 2, 1.1, 1.1, 1.1);
+        }
       }
-    }
   }
   for (const [cx, cz, r] of [[-12, -11, 1.2], [-10, -16, 0.65], [14, -14, 0.9], [-16, -27, 0.6], [18, -35, 0.8]]) {
     for (let x = -r;x <= r; x += 0.3)
@@ -1228,7 +1445,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
         const h = Math.sqrt(Math.max(0, r * r - x * x - z * z)) * 0.65;
         for (let y = -0.1;y < h; y += 0.3) {
           const v = 0.7 + random() * 0.4;
-          block(cx + x, y, cz + z, 0.3, [0.1 * v, 0.125 * v, 0.16 * v], 2);
+          block(cx + x, y, cz + z, 0.3, 0.1 * v, 0.125 * v, 0.16 * v, 2);
         }
       }
   }
@@ -1245,7 +1462,7 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       }
       const z = Math.sqrt(radius * radius - x * x - y * y) - depression;
       const v = (0.84 + relief(x * 0.2, y * 0.2) * 0.09) * (1 - Math.min(0.23, depression * 0.06));
-      block(x, y, Math.round(z * 0.22 / step) * step, step, [0.72 * v, 0.74 * v, 0.73 * v], 3, 1, 1, 1.4);
+      block(x, y, Math.round(z * 0.22 / step) * step, step, 0.72 * v, 0.74 * v, 0.73 * v, 3, 1, 1, 1.4);
     }
   for (const [cx, cy, cz, length] of [[-100, 91, -310, 110], [75, 114, -370, 175], [150, 65, -330, 90]]) {
     for (let i = 0;i < 1150; i++) {
@@ -1256,15 +1473,16 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       const y = cy + (u - 0.5) * 18 + Math.sin(u * 9) * 2 + wing * 9;
       const z = cz + wing * 15;
       const v = 0.45 + random() * 0.55, purple = (cx + 160) / 400;
-      block(Math.round(x), Math.round(y), Math.round(z), 0.9 + random() * 0.7, [(0.085 + purple * 0.035) * v, 0.1 * v, (0.15 + purple * 0.045) * v], 4);
+      block(Math.round(x), Math.round(y), Math.round(z), 0.9 + random() * 0.7, (0.085 + purple * 0.035) * v, 0.1 * v, (0.15 + purple * 0.045) * v, 4);
     }
   }
   for (let i = 0;i < 1000; i++) {
     const x = (random() - 0.5) * 1500, y = 15 + random() * 660, z = -1000;
     const v = 0.1 + Math.pow(random(), 3) * 0.7;
-    block(x, y, z, 0.45 + Math.sqrt(v) * 0.75, [v * 0.8, v * 0.86, v], 5);
+    block(x, y, z, 0.45 + Math.sqrt(v) * 0.75, v * 0.8, v * 0.86, v, 5);
   }
-  const batches = materials.map((material, type) => {
+  const instances = instanceBuf.subarray();
+  const batches = materials.map((material) => {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
@@ -1292,22 +1510,41 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   attribute(8, 3, 64, 28, 1);
   attribute(9, 3, 64, 40, 1);
   attribute(10, 3, 64, 52, 1);
-  const wash = { ...material(1), vao: gl.createVertexArray(), count: 0 };
+  const wash = { ...washMaterial, vao: gl.createVertexArray(), count: 0 };
   const screenVAO = gl.createVertexArray();
-  const targets = Array.from({ length: 2 }, () => ({ framebuffer: gl.createFramebuffer(), color: gl.createTexture(), depth: gl.createRenderbuffer() }));
-  let cachedMoon = null;
+  const staticTarget = { framebuffer: gl.createFramebuffer(), color: gl.createTexture(), depth: gl.createTexture() };
+  for (const tex of [staticTarget.color, staticTarget.depth]) {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  }
+  let cachedMoonX = NaN, cachedMoonY = NaN, cachedMoonZ = NaN;
   const obstacles = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, obstacles);
   for (const parameter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
     gl.texParameteri(gl.TEXTURE_2D, parameter, gl.NEAREST);
   for (const parameter of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
     gl.texParameteri(gl.TEXTURE_2D, parameter, gl.CLAMP_TO_EDGE);
+  // Preallocate obstacle solver buffers and cache the solved field by framing.
+  const obsWidth = 600, obsRows = 568, obsStep = 0.12, obsDiag = obsStep * Math.SQRT2;
+  const obsField = new Float32Array(obsWidth * obsRows * 3);
+  const obsArrival = new Float64Array(obsWidth * obsRows);
+  const obsPadded = new Float32Array(obsWidth * obsRows * 3);
+  let cachedFraming = NaN, cachedObstacles = null;
+  const contactOut = [0, 0, 0];
   function updateObstacles(framing) {
-    const width = 600, rows = 568, step = 0.12, diagonal = step * Math.SQRT2;
-    const field = new Float32Array(width * rows * 3), arrival = new Float64Array(width * rows);
-    const rockCells = new Map;
-    for (let i = 0;i < field.length; i += 3)
+    if (framing === cachedFraming && cachedObstacles)
+      return cachedObstacles;
+    const width = obsWidth, rows = obsRows, step = obsStep, diagonal = obsDiag;
+    const field = obsField, arrival = obsArrival, padded = obsPadded;
+    const rockCells = new Map();
+    for (let i = 0;i < field.length; i += 3) {
       field[i] = -100;
+      field[i + 1] = 0;
+      field[i + 2] = 100;
+    }
     for (let i = 0;i < instances.length; i += 11) {
       if (instances[i + 7] !== 2)
         continue;
@@ -1316,12 +1553,17 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       const top = instances[i + 1] + size * instances[i + 9] * 0.5;
       if (z + halfZ > -15) {
         const bounds = [x - halfX, x + halfX, z - halfZ, z + halfZ];
-        for (let cz = Math.floor(bounds[2]);cz <= Math.floor(bounds[3]); cz++)
-          for (let cx = Math.floor(bounds[0]);cx <= Math.floor(bounds[1]); cx++) {
-            const key = `${cx},${cz}`;
-            if (!rockCells.has(key))
-              rockCells.set(key, []);
-            rockCells.get(key).push(bounds);
+        const cz0 = Math.floor(bounds[2]), cz1 = Math.floor(bounds[3]);
+        const cx0 = Math.floor(bounds[0]), cx1 = Math.floor(bounds[1]);
+        for (let cz = cz0;cz <= cz1; cz++)
+          for (let cx = cx0;cx <= cx1; cx++) {
+            const key = (cz + 100) * 1024 + (cx + 100);
+            let list = rockCells.get(key);
+            if (!list) {
+              list = [];
+              rockCells.set(key, list);
+            }
+            list.push(bounds);
           }
       }
       const left = Math.max(0, Math.floor((x - halfX + 36) / step)), right = Math.min(width - 1, Math.ceil((x + halfX + 36) / step) - 1);
@@ -1329,93 +1571,130 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       for (let row = back;row <= front; row++)
         for (let col = left;col <= right; col++) {
           const cell = (row * width + col) * 3;
-          field[cell] = Math.max(field[cell], top);
+          if (top > field[cell]) field[cell] = top;
         }
     }
     for (let i = 0;i < arrival.length; i++) {
-      field[i * 3 + 2] = field[i * 3] > -100 ? 0 : 100;
-      arrival[i] = i < width && field[i * 3] === -100 ? 0 : Infinity;
+      const solid = field[i * 3] > -100;
+      field[i * 3 + 2] = solid ? 0 : 100;
+      arrival[i] = i < width && !solid ? 0 : Infinity;
     }
+    const twoStep2 = 2 * step * step;
     for (let pass = 0;pass < 2; pass++)
       for (const [dx, dy] of [[1, 1], [-1, 1], [-1, -1], [1, -1]])
-        for (let y = dy === 1 ? 1 : rows - 1;y > 0 && y < rows; y += dy)
+        for (let y = dy === 1 ? 1 : rows - 1;y > 0 && y < rows; y += dy) {
+          const rowBase = y * width;
           for (let x = dx === 1 ? 0 : width - 1;x >= 0 && x < width; x += dx) {
-            const i = y * width + x;
+            const i = rowBase + x;
             if (field[i * 3] > -100)
               continue;
-            const a = Math.min(x > 0 ? arrival[i - 1] : Infinity, x < width - 1 ? arrival[i + 1] : Infinity);
-            const b = Math.min(arrival[i - width], y < rows - 1 ? arrival[i + width] : Infinity);
-            const low = Math.min(a, b), difference = Math.abs(a - b);
+            const ax = x > 0 ? arrival[i - 1] : Infinity, bx = x < width - 1 ? arrival[i + 1] : Infinity;
+            const a = ax < bx ? ax : bx;
+            const ay = arrival[i - width], by = y < rows - 1 ? arrival[i + width] : Infinity;
+            const b = ay < by ? ay : by;
+            const low = a < b ? a : b;
             if (low === Infinity)
               continue;
-            const distance = difference >= step ? low + step : (a + b + Math.sqrt(2 * step * step - difference * difference)) * 0.5;
-            arrival[i] = Math.min(arrival[i], distance);
-          }
-    for (const direction of [1, -1])
-      for (let y = direction === 1 ? 0 : rows - 1;y >= 0 && y < rows; y += direction)
-        for (let x = direction === 1 ? 0 : width - 1;x >= 0 && x < width; x += direction) {
-          const i = (y * width + x) * 3 + 2, previousX = x - direction, previousY = y - direction;
-          if (previousX >= 0 && previousX < width)
-            field[i] = Math.min(field[i], field[i - direction * 3] + step);
-          if (previousY >= 0 && previousY < rows) {
-            field[i] = Math.min(field[i], field[i - direction * width * 3] + step);
-            for (const dx of [-1, 1])
-              if (x + dx >= 0 && x + dx < width)
-                field[i] = Math.min(field[i], field[i - direction * width * 3 + dx * 3] + diagonal);
+            const difference = Math.abs(a - b);
+            const distance = difference >= step ? low + step : (a + b + Math.sqrt(twoStep2 - difference * difference)) * 0.5;
+            if (distance < arrival[i]) arrival[i] = distance;
           }
         }
+    for (const direction of [1, -1]) {
+      const d3 = direction * 3, dRow = direction * width * 3;
+      for (let y = direction === 1 ? 0 : rows - 1;y >= 0 && y < rows; y += direction) {
+        const hasPrevY = y - direction >= 0 && y - direction < rows;
+        for (let x = direction === 1 ? 0 : width - 1;x >= 0 && x < width; x += direction) {
+          const i = (y * width + x) * 3 + 2;
+          let d = field[i];
+          const previousX = x - direction;
+          if (previousX >= 0 && previousX < width) {
+            const c = field[i - d3] + step;
+            if (c < d) d = c;
+          }
+          if (hasPrevY) {
+            const c = field[i - dRow] + step;
+            if (c < d) d = c;
+            if (x > 0) {
+              const dl = field[i - dRow - 3] + diagonal;
+              if (dl < d) d = dl;
+            }
+            if (x < width - 1) {
+              const dr = field[i - dRow + 3] + diagonal;
+              if (dr < d) d = dr;
+            }
+          }
+          field[i] = d;
+        }
+      }
+    }
     for (let i = 0;i < arrival.length; i++) {
       const direct = Math.floor(i / width) * step;
       field[i * 3 + 1] = Number.isFinite(arrival[i]) ? Math.min(6, Math.max(0, arrival[i] - direct)) * Math.exp(-field[i * 3 + 2] / 8) : 0;
     }
-    const padded = field.slice();
+    padded.set(field);
     for (let row = 1;row < rows - 1; row++)
       for (let col = 1;col < width - 1; col++) {
         const i = (row * width + col) * 3;
-        for (let dz = -1;dz <= 1; dz++)
-          for (let dx = -1;dx <= 1; dx++)
-            padded[i] = Math.max(padded[i], field[i + (dz * width + dx) * 3]);
+        let m = field[i];
+        for (let dz = -1;dz <= 1; dz++) {
+          const base = i + dz * width * 3;
+          const a = field[base - 3], b = field[base], c = field[base + 3];
+          if (a > m) m = a;
+          if (b > m) m = b;
+          if (c > m) m = c;
+        }
+        padded[i] = m;
       }
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, obstacles);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB32F, width, rows, 0, gl.RGB, gl.FLOAT, padded);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB16F, width, rows, 0, gl.RGB, gl.FLOAT, padded);
     function contact(x, z, size) {
       const col = Math.floor((x + 36) / step), row = Math.floor((z + 40) / step);
-      if (col < 0 || col >= width || row < 0 || row >= rows)
-        return [-100, 0, 100];
+      if (col < 0 || col >= width || row < 0 || row >= rows) {
+        contactOut[0] = -100; contactOut[1] = 0; contactOut[2] = 100;
+        return contactOut;
+      }
       const i = (row * width + col) * 3;
       let top = field[i];
       if (field[i + 2] < size + step) {
         const left = Math.max(0, Math.floor((x - size * 0.5 + 36) / step)), right = Math.min(width - 1, Math.floor((x + size * 0.5 + 36) / step));
         const back = Math.max(0, Math.floor((z - size * 0.5 + 40) / step)), front = Math.min(rows - 1, Math.floor((z + size * 0.5 + 40) / step));
         for (let y = back;y <= front; y++)
-          for (let x = left;x <= right; x++)
-            top = Math.max(top, field[(y * width + x) * 3]);
+          for (let colX = left;colX <= right; colX++) {
+            const v = field[(y * width + colX) * 3];
+            if (v > top) top = v;
+          }
       }
-      return [top, field[i + 1], field[i + 2]];
+      contactOut[0] = top; contactOut[1] = field[i + 1]; contactOut[2] = field[i + 2];
+      return contactOut;
     }
+    const candidates = new Set();
     function clip(x, z, size) {
       let tiles = [[x - size * 0.5, x + size * 0.5, z - size * 0.5, z + size * 0.5]];
-      const candidates = new Set;
-      for (let cz = Math.floor(z - size * 0.5);cz <= Math.floor(z + size * 0.5); cz++)
-        for (let cx = Math.floor(x - size * 0.5);cx <= Math.floor(x + size * 0.5); cx++)
-          for (const bounds of rockCells.get(`${cx},${cz}`) ?? [])
-            candidates.add(bounds);
+      candidates.clear();
+      const cz0 = Math.floor(z - size * 0.5), cz1 = Math.floor(z + size * 0.5);
+      const cx0 = Math.floor(x - size * 0.5), cx1 = Math.floor(x + size * 0.5);
+      for (let cz = cz0;cz <= cz1; cz++)
+        for (let cx = cx0;cx <= cx1; cx++) {
+          const list = rockCells.get((cz + 100) * 1024 + (cx + 100));
+          if (list)
+            for (let k = 0;k < list.length; k++)
+              candidates.add(list[k]);
+        }
       for (const [left, right, back, front] of candidates) {
         const remaining = [];
-        for (const [l, r, b, f] of tiles) {
+        for (let t = 0;t < tiles.length; t++) {
+          const tile = tiles[t], l = tile[0], r = tile[1], b = tile[2], f = tile[3];
           if (right <= l || left >= r || front <= b || back >= f) {
-            remaining.push([l, r, b, f]);
+            remaining.push(tile);
             continue;
           }
           const il = Math.max(l, left), ir = Math.min(r, right), ib = Math.max(b, back), iff = Math.min(f, front);
-          if (l < il)
-            remaining.push([l, il, b, f]);
-          if (ir < r)
-            remaining.push([ir, r, b, f]);
-          if (b < ib)
-            remaining.push([il, ir, b, ib]);
-          if (iff < f)
-            remaining.push([il, ir, iff, f]);
+          if (l < il) remaining.push([l, il, b, f]);
+          if (ir < r) remaining.push([ir, r, b, f]);
+          if (b < ib) remaining.push([il, ir, b, ib]);
+          if (iff < f) remaining.push([il, ir, iff, f]);
         }
         tiles = remaining;
         if (!tiles.length)
@@ -1423,72 +1702,105 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
       }
       return tiles;
     }
-    return { contact, clip };
+    cachedFraming = framing;
+    cachedObstacles = { contact, clip };
+    return cachedObstacles;
   }
-  function updateBatches(aspect, eye) {
-    const framing = Math.min(1, aspect / 1.5), obstacles = updateObstacles(framing);
+  const visibleBufs = batches.map((_, i) => createFloatBuf(i === 1 ? 1500000 : i === 0 ? 900000 : 120000));
+  const shoreWashBuf = createFloatBuf(300000);
+  const focalY = 1 / Math.tan(52 * Math.PI / 360);
+  const pitch = -0.026, cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch);
+  const viewMat = new Float32Array(16), projMat = new Float32Array(16), vpMat = new Float32Array(16);
+  const eyeVec = new Float32Array(3), moonPosVec = new Float32Array(3), moonScreenVec = new Float32Array(2);
+  function viewProjection(eye, aspect) {
+    viewMat[0] = 1; viewMat[1] = 0; viewMat[2] = 0; viewMat[3] = 0;
+    viewMat[4] = 0; viewMat[5] = cosPitch; viewMat[6] = -sinPitch; viewMat[7] = 0;
+    viewMat[8] = 0; viewMat[9] = sinPitch; viewMat[10] = cosPitch; viewMat[11] = 0;
+    viewMat[12] = -eye[0];
+    viewMat[13] = -cosPitch * eye[1] - sinPitch * eye[2];
+    viewMat[14] = sinPitch * eye[1] - cosPitch * eye[2];
+    viewMat[15] = 1;
+    const near = 0.1, far = 2200;
+    projMat.fill(0);
+    projMat[0] = focalY / aspect;
+    projMat[5] = focalY;
+    projMat[10] = (far + near) / (near - far);
+    projMat[11] = -1;
+    projMat[14] = 2 * far * near / (near - far);
+    return multiply(projMat, viewMat, vpMat);
+  }
+  function updateBatches(aspect, eye, matrix) {
+    const framing = Math.min(1, aspect / 1.5), obs = updateObstacles(framing);
     // Spread the fixed star field across wide skies without enlarging the cubes.
     const starFraming = Math.max(1, aspect / 1.5);
-    const visible = batches.map(() => []), shoreWash = [], slope = Math.tan(52 * Math.PI / 360) * aspect;
-    const matrix = viewProjection(eye, aspect);
+    for (let i = 0;i < visibleBufs.length; i++) visibleBufs[i].reset();
+    shoreWashBuf.reset();
+    const slope = aspect / focalY;
+    const m5 = matrix[5], m7 = matrix[7], m9 = matrix[9], m11 = matrix[11], m13 = matrix[13], m15 = matrix[15];
+    const absM5 = Math.abs(m5), absM7 = Math.abs(m7), absM9 = Math.abs(m9), absM11 = Math.abs(m11);
+    const eyeZ = eye[2];
     for (let i = 0;i < instances.length; i += 11) {
       const type = instances[i + 7], size = instances[i + 3];
-      const x = instances[i] * (type === 5 ? starFraming : type === 2 || type === 4 ? framing : 1), z = instances[i + 2];
+      const rawX = instances[i], rawY = instances[i + 1], z = instances[i + 2];
+      const x = rawX * (type === 5 ? starFraming : type === 2 || type === 4 ? framing : 1);
+      const sx = instances[i + 8], sy = instances[i + 9], sz = instances[i + 10];
       if (type !== 3 && type !== 6) {
-        const radius = size * Math.max(instances[i + 8], instances[i + 9], instances[i + 10]);
-        const depth = eye[2] - z;
-        if (depth + radius < 0 || Math.abs(x) > Math.max(0, depth) * slope + radius * 2 + 1)
+        const radius = size * (sx > sy ? (sx > sz ? sx : sz) : (sy > sz ? sy : sz));
+        const depth = eyeZ - z;
+        if (depth + radius < 0 || Math.abs(x) > (depth > 0 ? depth : 0) * slope + radius * 2 + 1)
           continue;
-        const y = type === 1 ? 0 : instances[i + 1];
-        const halfY = type === 1 ? 1.6 : size * instances[i + 9] * 0.5;
-        const clipY = matrix[5] * y + matrix[9] * z + matrix[13];
-        const clipW = matrix[7] * y + matrix[11] * z + matrix[15];
-        const margin = Math.abs(matrix[5]) * halfY + Math.abs(matrix[9]) * radius + Math.abs(matrix[7]) * halfY + Math.abs(matrix[11]) * radius;
+        const y = type === 1 ? 0 : rawY;
+        const halfY = type === 1 ? 1.6 : size * sy * 0.5;
+        const clipY = m5 * y + m9 * z + m13;
+        const clipW = m7 * y + m11 * z + m15;
+        const margin = (absM5 + absM7) * halfY + (absM9 + absM11) * radius;
         if (Math.abs(clipY) > clipW + margin)
           continue;
       }
-      const rock = type === 1 ? obstacles.contact(x, z, size) : [-100, 0, 100];
+      const r = instances[i + 4], g = instances[i + 5], b = instances[i + 6];
       if (type === 1) {
         const shore = z - shoreline(x);
         if (shore > 3.2)
           continue;
-        if (z > -15 && rock[2] < size + 0.12) {
-          for (const [left, right, back, front] of obstacles.clip(x, z, size)) {
-            const tile = instances.slice(i, i + 11), tx = (left + right) * 0.5, tz = (back + front) * 0.5;
-            tile[0] = tx;
-            tile[1] = sandHeight(tx, tz);
-            tile[2] = tz;
-            tile[8] = (right - left) / size;
-            tile[10] = (front - back) / size;
-            const destination = tz - shoreline(tx) >= -2.001 ? shoreWash : visible[1];
-            const contact = obstacles.contact(tx, tz, 0);
-            destination.push(...tile, -100, contact[1], contact[2]);
+        const rock = obs.contact(x, z, size);
+        const rx = rock[0], ry = rock[1], rz = rock[2];
+        if (z > -15 && rz < size + 0.12) {
+          const tiles = obs.clip(x, z, size);
+          for (let t = 0;t < tiles.length; t++) {
+            const [left, right, back, front] = tiles[t];
+            const tx = (left + right) * 0.5, tz = (back + front) * 0.5;
+            const dest = tz - shoreline(tx) >= -2.001 ? shoreWashBuf : visibleBufs[1];
+            const c = obs.contact(tx, tz, 0);
+            dest.push14(tx, sandHeight(tx, tz), tz, size, r, g, b, 1, (right - left) / size, sy, (front - back) / size, -100, c[1], c[2]);
           }
           continue;
         }
-        if (rock[0] > 1.6)
+        if (rx > 1.6)
           continue;
+        const dest = shore >= -2.001 ? shoreWashBuf : visibleBufs[1];
+        dest.push14(rawX, rawY, z, size, r, g, b, 1, sx, sy, sz, rx, ry, rz);
+      } else if (type === 2 && rawY < 0) {
+        const halfX = size * sx * 0.5, halfZ = size * sz * 0.5;
+        let bottom = rawY - size * sy * 0.5;
+        for (let dx = -1;dx <= 1; dx++)
+          for (let dz = -1;dz <= 1; dz++) {
+            const s = sandHeight(x + dx * halfX, z + dz * halfZ) - 0.12;
+            if (s < bottom) bottom = s;
+          }
+        const top = rawY + size * sy * 0.5;
+        visibleBufs[2].push14(rawX, (top + bottom) * 0.5, z, size, r, g, b, 2, sx, (top - bottom) / size, sz, -100, 0, 100);
+      } else {
+        visibleBufs[type].push14(type === 5 ? x : rawX, rawY, z, size, r, g, b, type, sx, sy, sz, -100, 0, 100);
       }
-      const destination = type === 1 && z - shoreline(x) >= -2.001 ? shoreWash : visible[type];
-      const instance = instances.slice(i, i + 11);
-      if (type === 5) instance[0] = x;
-      if (type === 2 && instance[1] < 0) {
-        const halfX = size * instance[8] * 0.5, halfZ = size * instance[10] * 0.5;
-        const bottom = Math.min(instance[1] - size * instance[9] * 0.5, ...[-1, 0, 1].flatMap((dx) => [-1, 0, 1].map((dz) => sandHeight(x + dx * halfX, z + dz * halfZ) - 0.12)));
-        const top = instance[1] + size * instance[9] * 0.5;
-        instance[1] = (top + bottom) * 0.5;
-        instance[9] = (top - bottom) / size;
-      }
-      destination.push(...instance, ...rock);
     }
-    const oceanCount = visible[1].length / 14;
-    for (const value of shoreWash)
-      visible[1].push(value);
-    wash.count = shoreWash.length / 14;
+    const oceanCount = visibleBufs[1].length / 14;
+    visibleBufs[1].append(shoreWashBuf);
+    wash.count = shoreWashBuf.length / 14;
     batches.forEach((batch, i) => {
-      batch.count = visible[i].length / 14;
+      const sub = visibleBufs[i].subarray();
+      batch.count = sub.length / 14;
       gl.bindBuffer(gl.ARRAY_BUFFER, batch.data);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(visible[i]), gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, sub, gl.STATIC_DRAW);
     });
     gl.bindBuffer(gl.ARRAY_BUFFER, waveState);
     gl.bufferData(gl.ARRAY_BUFFER, batches[1].count * 64, gl.DYNAMIC_COPY);
@@ -1510,16 +1822,19 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     attribute(10, 3, 64, oceanCount * 64 + 52, 1);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
-  function viewProjection(eye, aspect) {
-    const pitch = -0.026, c = Math.cos(pitch), s = Math.sin(pitch);
-    const view = [1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, -eye[0], -c * eye[1] - s * eye[2], s * eye[1] - c * eye[2], 1];
-    const f = 1 / Math.tan(52 * Math.PI / 360), near = 0.1, far = 2200;
-    const projection = [f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0];
-    return multiply(projection, view);
-  }
   let elapsed = 3.5;
   const moonOffset = [0, 0], moonVelocity = [0, 0];
   let lastPointer = null, moonHit = null;
+  let cachedAspect = 1, cachedFramingUniform = 1, cachedHorizonY = 0.5;
+  let rectLeft = 0, rectTop = 0, rectWidth = 1, rectHeight = 1;
+  function projectY(x, y, z, out) {
+    const cx = vpMat[0] * x + vpMat[4] * y + vpMat[8] * z + vpMat[12];
+    const cy = vpMat[1] * x + vpMat[5] * y + vpMat[9] * z + vpMat[13];
+    const cw = vpMat[3] * x + vpMat[7] * y + vpMat[11] * z + vpMat[15];
+    out[0] = cx / cw * 0.5 + 0.5;
+    out[1] = cy / cw * 0.5 + 0.5;
+  }
+  const tmpProj = [0, 0];
   function startPointer(e) {
     lastPointer = { x: e.clientX, y: e.clientY, time: e.timeStamp, id: e.pointerId };
   }
@@ -1562,69 +1877,102 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
   function resize() {
     lastPointer = null;
     moonHit = null;
-    const aspect = canvas.width / canvas.height, portrait = Math.max(0, Math.min(1, (1.2 - aspect) / 0.7));
-    updateBatches(aspect, [0, 4.8 - portrait * 1.4, 16 - portrait * 8]);
-    for (const target of targets) {
-      gl.bindTexture(gl.TEXTURE_2D, target.color);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-      gl.bindRenderbuffer(gl.RENDERBUFFER, target.depth);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, canvas.width, canvas.height);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.color, 0);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, target.depth);
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
-        throw new Error("Incomplete beach framebuffer");
+    cachedAspect = canvas.width / canvas.height;
+    cachedFramingUniform = Math.min(1, cachedAspect / 1.5);
+    const portrait = Math.max(0, Math.min(1, (1.2 - cachedAspect) / 0.7));
+    eyeVec[0] = 0;
+    eyeVec[1] = 4.8 - portrait * 1.4;
+    eyeVec[2] = 16 - portrait * 8;
+    const vp = viewProjection(eyeVec, cachedAspect);
+    projectY(0, 0, -1800, tmpProj);
+    cachedHorizonY = tmpProj[1];
+    const rect = canvas.getBoundingClientRect();
+    rectLeft = rect.left; rectTop = rect.top; rectWidth = rect.width; rectHeight = rect.height;
+    const vh = Math.max(1, Math.min(canvas.height, rectHeight || innerHeight));
+    const starScale = 2.5 / (focalY * vh);
+    updateBatches(cachedAspect, eyeVec, vp);
+    // Upload static camera/viewport uniforms once per resize.
+    for (const mat of [...batches, wash]) {
+      gl.useProgram(mat.shader);
+      if (mat.uniforms.vp !== null) gl.uniformMatrix4fv(mat.uniforms.vp, false, vp);
+      if (mat.uniforms.eye !== null) gl.uniform3fv(mat.uniforms.eye, eyeVec);
+      if (mat.uniforms.framing !== null) gl.uniform1f(mat.uniforms.framing, cachedFramingUniform);
+      if (mat.uniforms.starScale !== null) gl.uniform1f(mat.uniforms.starScale, starScale);
+      if (mat.uniforms.obstacles !== null) gl.uniform1i(mat.uniforms.obstacles, 0);
     }
+    gl.useProgram(waveProgram);
+    gl.uniform3fv(waveUniforms.eye, eyeVec);
+    gl.useProgram(sky);
+    gl.uniform1f(skyUniforms.aspect, cachedAspect);
+    gl.uniform1f(skyUniforms.horizon, cachedHorizonY);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, staticTarget.color);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, canvas.width, canvas.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, staticTarget.depth);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, canvas.width, canvas.height, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, staticTarget.framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, staticTarget.color, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, staticTarget.depth, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE)
+      throw new Error("Incomplete beach framebuffer");
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, obstacles);
-    cachedMoon = null;
+    cachedMoonX = NaN;
+  }
+  function drawBatch(batch, moonVisibility, count = batch.count) {
+    if (!count)
+      return;
+    const u = batch.uniforms;
+    gl.useProgram(batch.shader);
+    gl.bindVertexArray(batch.vao);
+    if (u.time !== null) gl.uniform1f(u.time, elapsed);
+    if (u.moonPosition !== null) gl.uniform3fv(u.moonPosition, moonPosVec);
+    if (u.moonVisibility !== null) gl.uniform1f(u.moonVisibility, moonVisibility);
+    gl.drawElementsInstanced(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0, count);
   }
   function render(dt, animated) {
     elapsed += dt;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, obstacles);
-    if (animated) {
+    if (animated && (moonOffset[0] !== 0 || moonOffset[1] !== 0 || moonVelocity[0] !== 0 || moonVelocity[1] !== 0)) {
       const decay = Math.exp(-3.2 * dt), c = Math.cos(8 * dt), s = Math.sin(8 * dt);
       for (let i = 0;i < 2; i++) {
         const x = moonOffset[i], v = moonVelocity[i], b = (v + 3.2 * x) / 8;
         moonOffset[i] = decay * (x * c + b * s);
         moonVelocity[i] = decay * ((8 * b - 3.2 * x) * c - (8 * x + 3.2 * b) * s);
       }
-      if (Math.hypot(...moonOffset, ...moonVelocity) < 0.0001) {
-        moonOffset.fill(0);
-        moonVelocity.fill(0);
+      if (Math.hypot(moonOffset[0], moonOffset[1], moonVelocity[0], moonVelocity[1]) < 0.0001) {
+        moonOffset[0] = 0; moonOffset[1] = 0;
+        moonVelocity[0] = 0; moonVelocity[1] = 0;
       }
     }
-    const aspect = canvas.width / canvas.height;
-    const portrait = Math.max(0, Math.min(1, (1.2 - aspect) / 0.7));
-    const eye = [0, 4.8 - portrait * 1.4, 16 - portrait * 8];
-    const vp = viewProjection(eye, aspect);
-    const moonPosition = [-200 * Math.min(1, aspect / 1.65) + moonOffset[0], -8 + moonOffset[1], -700];
-    const moonHeight = Math.max(-1, Math.min(1, (moonPosition[1] - eye[1] * (1 - 1 / 2.9)) / 52));
-    const moonVisibility = (Math.acos(-moonHeight) + moonHeight * Math.sqrt(1 - moonHeight * moonHeight)) / Math.PI;
-    const project = (p) => {
-      const c = [0, 0, 0, 0].map((_, r) => p.reduce((sum, v, col) => sum + vp[col * 4 + r] * v, 0));
-      return [c[0] / c[3] * 0.5 + 0.5, c[1] / c[3] * 0.5 + 0.5];
-    };
-    const moon = project([...moonPosition, 1]);
-    const moonTop = project([moonPosition[0], moonPosition[1] + 52, moonPosition[2], 1]);
-    const horizon = project([0, 0, -1800, 1]);
-    const rect = canvas.getBoundingClientRect(), radius = (moonTop[1] - moon[1]) * rect.height;
-    moonHit = {
-      x: rect.left + moon[0] * rect.width,
-      y: rect.top + (1 - moon[1]) * rect.height,
-      radius,
-      horizon: rect.top + (1 - horizon[1]) * rect.height,
-      height: rect.height,
-      worldPerPixel: 52 / radius
-    };
+    const mx = -200 * Math.min(1, cachedAspect / 1.65) + moonOffset[0];
+    const my = -8 + moonOffset[1];
+    const mz = -700;
+    const moonChanged = mx !== cachedMoonX || my !== cachedMoonY || mz !== cachedMoonZ;
+    moonPosVec[0] = mx; moonPosVec[1] = my; moonPosVec[2] = mz;
+    let moonVisibility = 0;
+    if (moonChanged || !moonHit) {
+      const moonHeight = Math.max(-1, Math.min(1, (my - eyeVec[1] * (1 - 1 / 2.9)) / 52));
+      moonVisibility = (Math.acos(-moonHeight) + moonHeight * Math.sqrt(1 - moonHeight * moonHeight)) / Math.PI;
+      projectY(mx, my, mz, moonScreenVec);
+      projectY(mx, my + 52, mz, tmpProj);
+      const radius = (tmpProj[1] - moonScreenVec[1]) * rectHeight;
+      moonHit = {
+        x: rectLeft + moonScreenVec[0] * rectWidth,
+        y: rectTop + (1 - moonScreenVec[1]) * rectHeight,
+        radius,
+        horizon: rectTop + (1 - cachedHorizonY) * rectHeight,
+        height: rectHeight,
+        worldPerPixel: 52 / radius
+      };
+    }
     gl.useProgram(waveProgram);
     gl.bindVertexArray(waveVAO);
     gl.uniform1f(waveUniforms.time, elapsed);
-    gl.uniform3fv(waveUniforms.moonPosition, moonPosition);
-    gl.uniform3fv(waveUniforms.eye, eye);
+    gl.uniform3fv(waveUniforms.moonPosition, moonPosVec);
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, waveFeedback);
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, waveState);
     gl.enable(gl.RASTERIZER_DISCARD);
@@ -1636,52 +1984,42 @@ function createBeachScene({ gl, canvas, program, buffer, attribute, cubeBuffer, 
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.disable(gl.CULL_FACE);
-    const draw = ({ shader, uniforms, vao, count }) => {
-      if (!count)
-        return;
-      gl.useProgram(shader);
-      gl.bindVertexArray(vao);
-      gl.uniformMatrix4fv(uniforms.vp, false, vp);
-      gl.uniform1f(uniforms.time, elapsed);
-      gl.uniform3fv(uniforms.moonPosition, moonPosition);
-      gl.uniform3fv(uniforms.eye, eye);
-      gl.uniform1f(uniforms.moonVisibility, moonVisibility);
-      gl.uniform1i(uniforms.obstacles, 0);
-      gl.uniform1f(uniforms.framing, Math.min(1, aspect / 1.5));
-      gl.uniform1f(uniforms.viewportHeight, Math.min(canvas.height, canvas.clientHeight));
-      gl.drawElementsInstanced(gl.TRIANGLES, indices.length, gl.UNSIGNED_SHORT, 0, count);
-    };
-    if (!cachedMoon || moonPosition.some((v, i) => v !== cachedMoon[i])) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, targets[0].framebuffer);
+    if (moonChanged) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, staticTarget.framebuffer);
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.disable(gl.DEPTH_TEST);
       gl.useProgram(sky);
       gl.bindVertexArray(screenVAO);
-      gl.uniform2fv(skyUniforms.moonScreen, moon);
-      gl.uniform1f(skyUniforms.aspect, aspect);
-      gl.uniform1f(skyUniforms.horizon, horizon[1]);
+      gl.uniform2fv(skyUniforms.moonScreen, moonScreenVec);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.enable(gl.DEPTH_TEST);
-      for (const type of [0, 2, 3, 4])
-        draw(batches[type]);
+      drawBatch(batches[0], moonVisibility);
+      drawBatch(batches[2], moonVisibility);
+      drawBatch(batches[3], moonVisibility);
+      drawBatch(batches[4], moonVisibility);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
-      draw(batches[5]);
+      drawBatch(batches[5], moonVisibility);
       gl.disable(gl.BLEND);
-      cachedMoon = moonPosition;
+      cachedMoonX = mx; cachedMoonY = my; cachedMoonZ = mz;
     }
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targets[0].framebuffer);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, targets[1].framebuffer);
-    gl.blitFramebuffer(0, 0, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targets[1].framebuffer);
-    gl.enable(gl.DEPTH_TEST);
-    draw({ ...batches[1], count: batches[1].count - wash.count });
-    draw(wash);
-    draw(batches[6]);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, targets[1].framebuffer);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    gl.blitFramebuffer(0, 0, canvas.width, canvas.height, 0, 0, canvas.width, canvas.height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    // Restore static color + depth directly into the default framebuffer in one pass.
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.ALWAYS);
+    gl.depthMask(true);
+    gl.useProgram(restoreProgram);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, staticTarget.color);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, staticTarget.depth);
+    gl.bindVertexArray(screenVAO);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.depthFunc(gl.LESS);
+    gl.activeTexture(gl.TEXTURE0);
+    drawBatch(batches[1], moonVisibility, batches[1].count - wash.count);
+    drawBatch(wash, moonVisibility);
+    drawBatch(batches[6], moonVisibility);
   }
   return {
     resize,
@@ -1706,29 +2044,38 @@ if (!gl) {
   start(gl);
 }
 function start(gl) {
-  function program(vs, fs, feedback) {
-    const shaders = [vs, fs].map((source, i) => {
-      const shader = gl.createShader(i ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS))
-        throw new Error(gl.getShaderInfoLog(shader));
-      return shader;
+  // Compile and link a batch of programs before querying status to allow parallel shader compilation.
+  function compilePrograms(specs) {
+    const entries = specs.map(([vs, fs, feedback]) => {
+      const v = gl.createShader(gl.VERTEX_SHADER);
+      gl.shaderSource(v, vs);
+      gl.compileShader(v);
+      const f = gl.createShader(gl.FRAGMENT_SHADER);
+      gl.shaderSource(f, fs);
+      gl.compileShader(f);
+      const p = gl.createProgram();
+      gl.attachShader(p, v);
+      gl.attachShader(p, f);
+      if (feedback)
+        gl.transformFeedbackVaryings(p, feedback, gl.INTERLEAVED_ATTRIBS);
+      gl.linkProgram(p);
+      return { p, v, f };
     });
-    const p = gl.createProgram();
-    shaders.forEach((s) => gl.attachShader(p, s));
-    if (feedback)
-      gl.transformFeedbackVaryings(p, feedback, gl.INTERLEAVED_ATTRIBS);
-    gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS))
-      throw new Error(gl.getProgramInfoLog(p));
-    shaders.forEach((s) => gl.deleteShader(s));
-    return p;
+    return entries.map(({ p, v, f }) => {
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        const vLog = gl.getShaderParameter(v, gl.COMPILE_STATUS) ? "" : gl.getShaderInfoLog(v);
+        const fLog = gl.getShaderParameter(f, gl.COMPILE_STATUS) ? "" : gl.getShaderInfoLog(f);
+        throw new Error(vLog || fLog || gl.getProgramInfoLog(p));
+      }
+      gl.deleteShader(v);
+      gl.deleteShader(f);
+      return p;
+    });
   }
   function buffer(data) {
     const b = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, data instanceof Float32Array ? data : new Float32Array(data), gl.STATIC_DRAW);
     return b;
   }
   function attribute(index, size, stride, offset, divisor = 0) {
@@ -1736,32 +2083,52 @@ function start(gl) {
     gl.vertexAttribPointer(index, size, gl.FLOAT, false, stride, offset);
     gl.vertexAttribDivisor(index, divisor);
   }
-  function multiply(projection, view) {
-    const result = new Float32Array(16);
-    for (let col = 0;col < 4; col++)
-      for (let row = 0;row < 4; row++)
-        for (let k = 0;k < 4; k++) {
-          result[col * 4 + row] += projection[k * 4 + row] * view[col * 4 + k];
-        }
+  function multiply(projection, view, result = new Float32Array(16)) {
+    for (let col = 0;col < 4; col++) {
+      const c4 = col * 4;
+      const v0 = view[c4], v1 = view[c4 + 1], v2 = view[c4 + 2], v3 = view[c4 + 3];
+      for (let row = 0;row < 4; row++) {
+        result[c4 + row] = projection[row] * v0 + projection[4 + row] * v1 + projection[8 + row] * v2 + projection[12 + row] * v3;
+      }
+    }
     return result;
   }
-  const cube = [], cubeIndices = [];
+  // 12-vertex cube for space (avoids flat-varying provoking-vertex overhead in ANGLE/D3D11)
+  // and 7-vertex flat-provoking cube for beach (where flat varyings are already active).
+  const spaceCube = [], spaceCubeIndices = [];
   const faces = [
     [[1, 0, 0], [[1, -1, -1], [1, 1, -1], [1, 1, 1], [1, -1, 1]]],
     [[0, 1, 0], [[-1, 1, -1], [-1, 1, 1], [1, 1, 1], [1, 1, -1]]],
     [[0, 0, 1], [[-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]]]
   ];
   for (const [normal, corners] of faces) {
-    const base = cube.length / 6;
+    const base = spaceCube.length / 6;
     for (const corner of corners)
-      cube.push(...corner.map((v) => v * 0.5), ...normal);
-    for (const i of [0, 1, 2, 0, 2, 3])
-      cubeIndices.push(base + i);
+      spaceCube.push(corner[0] * 0.5, corner[1] * 0.5, corner[2] * 0.5, normal[0], normal[1], normal[2]);
+    spaceCubeIndices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
-  const cubeBuffer = buffer(cube), cubeIndexBuffer = gl.createBuffer();
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIndexBuffer);
-  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(cubeIndices), gl.STATIC_DRAW);
-  const shared = { gl, canvas, program, buffer, attribute, cubeBuffer, cubeIndexBuffer, cubeIndices, multiply };
+  const spaceCubeBuffer = buffer(spaceCube), spaceCubeIndexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, spaceCubeIndexBuffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(spaceCubeIndices), gl.STATIC_DRAW);
+  const flatCube = [
+    0.5, -0.5, -0.5, 1, 0, 0, // 0: +X provoking corner
+    -0.5, 0.5, -0.5, 0, 1, 0, // 1: +Y provoking corner
+    -0.5, -0.5, 0.5, 0, 0, 1, // 2: +Z provoking corner
+    0.5, 0.5, -0.5, 0, 0, 0,  // 3: shared X/Y
+    0.5, 0.5, 0.5, 0, 0, 0,   // 4: shared X/Y/Z
+    0.5, -0.5, 0.5, 0, 0, 0,  // 5: shared X/Z
+    -0.5, 0.5, 0.5, 0, 0, 0   // 6: shared Y/Z
+  ];
+  const flatCubeIndices = [
+    3, 4, 0, 4, 5, 0, // +X face (provoking vertex 0)
+    6, 4, 1, 4, 3, 1, // +Y face (provoking vertex 1)
+    5, 4, 2, 4, 6, 2  // +Z face (provoking vertex 2)
+  ];
+  const flatCubeBuffer = buffer(flatCube), flatCubeIndexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, flatCubeIndexBuffer);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(flatCubeIndices), gl.STATIC_DRAW);
+  const spaceShared = { gl, canvas, compilePrograms, buffer, attribute, cubeBuffer: spaceCubeBuffer, cubeIndexBuffer: spaceCubeIndexBuffer, cubeIndices: spaceCubeIndices, multiply };
+  const beachShared = { gl, canvas, compilePrograms, buffer, attribute, cubeBuffer: flatCubeBuffer, cubeIndexBuffer: flatCubeIndexBuffer, cubeIndices: flatCubeIndices, multiply };
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
   const staticBackground = document.querySelector("#static-background");
   const choices = document.querySelectorAll('input[name="scene"]');
@@ -1774,8 +2141,8 @@ function start(gl) {
       selected = "beach";
   } catch {}
   staticBackground.checked = backgroundPreference ?? motion.matches;
-  let paused = staticBackground.checked, frame = null, previous = null, nextRender = 0;
-  const scenes = {};
+  let paused = staticBackground.checked, frame = null, previous = null, nextRender = 0, resizeFrame = null;
+  const scenes = {}, sceneSizes = {};
   let scene;
   function requestFrame() {
     if (frame === null && !document.hidden && !gl.isContextLost())
@@ -1787,17 +2154,33 @@ function start(gl) {
     previous = null;
     scene?.resetPointer();
   }
-  function resize() {
+  function resize(force = false) {
     if (gl.isContextLost())
       return;
     scene.resetPointer();
     // Keep each scene's existing pixel budget, independent of refresh rate.
     const ratio = selected === "beach" ? Math.min(devicePixelRatio || 1, 2, Math.sqrt(1200000 / (innerWidth * innerHeight))) : Math.min(devicePixelRatio || 1, 1.5, 1920 / innerWidth);
-    canvas.width = Math.round(innerWidth * ratio);
-    canvas.height = Math.round(innerHeight * ratio);
-    gl.activeTexture(gl.TEXTURE0);
-    scene.resize();
+    const width = Math.round(innerWidth * ratio);
+    const height = Math.round(innerHeight * ratio);
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const prev = sceneSizes[selected];
+    if (force || !prev || prev.width !== width || prev.height !== height || prev.innerW !== innerWidth || prev.innerH !== innerHeight) {
+      gl.activeTexture(gl.TEXTURE0);
+      scene.resize();
+      sceneSizes[selected] = { width, height, innerW: innerWidth, innerH: innerHeight };
+    }
     requestFrame();
+  }
+  function scheduleResize() {
+    if (resizeFrame !== null)
+      return;
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = null;
+      resize();
+    });
   }
   function selectScene(value) {
     suspend();
@@ -1805,14 +2188,14 @@ function start(gl) {
     // Build lazily and reuse resources; switches never add another animation loop.
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
-    scene = scenes[value] ??= value === "beach" ? createBeachScene(shared) : createSpaceScene(shared);
+    scene = scenes[value] ??= value === "beach" ? createBeachScene(beachShared) : createSpaceScene(spaceShared);
     document.documentElement.dataset.scene = value;
     choices.forEach((input) => {
       input.checked = input.value === value;
     });
     const beach = value === "beach";
     canvas.setAttribute("aria-label", beach ? "A moonlit voxel beach with breaking waves. Move your pointer or swipe across the moon to bob it. Press Space to pause." : "A golden voxel star feeding a black hole's rotating accretion disk, with faint voxel galaxies and nebulae in the distance. Move your pointer or swipe to disturb the stream. Press Space to pause.");
-    document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.documentElement).getPropertyValue("--page-background").trim();
+    document.querySelector('meta[name="theme-color"]').content = beach ? "#050a14" : "#030305";
     resize();
   }
   function updateMotion(savePreference = false) {
@@ -1861,7 +2244,7 @@ function start(gl) {
   canvas.addEventListener("pointerleave", () => scene.pointerleave());
   window.addEventListener("pointercancel", () => scene.resetPointer());
   window.addEventListener("blur", () => scene.resetPointer());
-  window.addEventListener("resize", resize);
+  window.addEventListener("resize", scheduleResize);
   window.addEventListener("keydown", (event) => {
     if (event.code === "Space" && event.target === document.body) {
       event.preventDefault();
