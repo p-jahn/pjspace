@@ -2,6 +2,14 @@
 function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cubeBuffer, cubeIndexBuffer, cubeIndices, multiply }) {
   // Rendering and simulation use the same path so strokes hit the visible stream.
   const streamPath = `
+    float eruptionAge(float clock) {
+      return mod(clock+1.8*sin(clock*.19)+5.,21.)-5.;
+    }
+    // Evaluate each parcel at its launch time, even while feedback is asleep.
+    float surge(float launchTime) {
+      float age=eruptionAge(launchTime-1.5);
+      return 1.-smoothstep(0.,2.2,abs(age));
+    }
     vec3 streamPoint(vec3 parcel,float travel,float clock,out float u,out float merge,out float angle) {
       u=(sqrt(1.+24.*travel)-1.)/4.;
       float k=1.-u;
@@ -16,6 +24,9 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       path+=vec3(0.,1.14,2.775)*16.*u*u*k*k;
       float width=.28+.26*sin(u*3.14159)+.55*launch;
       merge=smoothstep(.65,1.,u);
+      float wave=surge(clock-travel/.065)*(1.-merge);
+      width*=.88+.63*wave;
+      path.y+=wave*(.21+.12*sin(parcel.z+u*6.));
       vec3 spread=vec3(sin(u*11.+parcel.z)*.018,
         (parcel.y+sin(u*9.+parcel.z)*.16)*width,
         (parcel.y*.45+sin(u*7.+parcel.z)*.12)*width);
@@ -31,14 +42,15 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       vec3 direction=normalize(p);
       float facing=max(dot(direction,pull),0.);
       vec3 across=p-pull*dot(p,pull);
-      // Keep a shallow tidal bulge; loose grains, not solid voxels, form the neck.
+      // The shoulder strains ahead of each pulse, then recoils as the cap sheds.
       float f2=facing*facing;
-      p-=across*.12*f2*f2;
-      p+=pull*.10*f2*facing;
+      float tension=surge(time+1.25)-.38*surge(time-.65);
+      p-=across*(.13+.14*tension)*f2*f2;
+      p+=pull*(.31+.64*tension+.09*sin(time*1.6))*f2*facing;
       if(facing>.42) {
         // Broad, uneven folds strain toward the release area, not into a pointed neck.
         float strain=smoothstep(.42,.86,facing)*(1.-smoothstep(.96,1.,facing));
-        float fold=sin(across.y*2.8+across.z*1.9+.65*sin(across.z*2.3-time*.12)+time*.10);
+        float fold=sin(across.y*2.8+across.z*1.9+.65*sin(across.z*2.3-time*.65)+time*.57);
         float relief=strain*mix(.5,1.,smoothstep(-1.2,.7,across.y));
         p+=direction*fold*.16*relief;
         p+=(pull*(.08+.05*fold)-across*.035)*relief;
@@ -60,6 +72,7 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     uniform vec3 edgeColor;
     uniform float starScale;
     uniform float phaseOffset;
+    uniform highp sampler2D feeding;
     const bool ejecta=${detached};
     out vec3 vColor;
     mat3 turn(float a) {
@@ -90,6 +103,9 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         p=rotation*p;
         vec3 pull=normalize(vec3(1.,-.30,0.));
         float facing=max(dot(normalize(p),pull),0.);
+        float cells=sin(p.y*3.+time*.6+sin(p.z*4.))*sin(p.x*3.-time*.4+p.z*2.);
+        emission.gb*=.65+.48*smoothstep(-.6,.7,cells);
+        emission+=vec3(.6,.5,.21)*surge(time)*smoothstep(.52,.94,facing);
         egress=smoothstep(.75,.995,facing)*.35;
         // Open the facing cap into uneven grains rather than a hard, solid rim.
         size*=mix(1.,.18+.35*fract(tint.r*17.),smoothstep(.78,.995,facing));
@@ -106,12 +122,17 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
           vec3 local=p-vec3(5.3,-.45,0.);
           float radius=length(local.xz), heat=clamp(1.-(radius-.83)/1.4,0.,1.);
           emission=vec3(1.65,.25+heat*1.05,.04+heat*.8)*.95;
+          emission=mix(vec3(.3,.95,1.8),emission,smoothstep(.2,.85,recovery.z));
           merge=1.; egress=0.; rotation=turn(atan(local.z,local.x));
           size*=1.-smoothstep(.65,1.,recovery.z);
         } else {
           float u, angle;
           // In the detached program the unused return value (spread/ripple) is eliminated.
-          vec3 path=streamPoint(data.xyz,ejecta ? recovery.y : fract(positionPhase.w+phaseOffset),time,u,merge,angle);
+          float travel=ejecta ? recovery.y : fract(positionPhase.w+phaseOffset);
+          vec3 path=streamPoint(data.xyz,travel,time,u,merge,angle);
+          float pulse=surge(time-travel/.065);
+          size*=.93+.46*pulse;
+          emission+=vec3(.55,.54,.42)*pulse;
           // Heat belongs to each moving parcel; only its cooling follows the path.
           float parcelHeat=.18+.82*smoothstep(-.45,.55,sin(data.x*61.+data.z*1.7+sin(data.y*3.)));
           egress=(1.-smoothstep(.015,.30,u))*parcelHeat*.55;
@@ -170,6 +191,55 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         vec3 diskEmission=vec3(1.65,.25+heat*1.05,.04+heat*.8)*.95;
         emission=mix(emission,diskEmission,merge);
         rotation=turn(mix(a,diskAngle,merge));
+      } else if(type>6.5) {
+        // Static seeds drive both magnetic loops and polar outflow. No particle uploads.
+        if(tint.w<0.) {
+          float travel=fract(data.x+time*.58);
+          // Every height reads the same charge so even the tips discharge immediately.
+          float power=texelFetch(feeding,ivec2(0),0).b;
+          float height=.78+travel*(2.+travel*5.);
+          float spin=data.y+travel*5.-time*2.;
+          float radius=(.075+.37*travel)*data.z*(1.+.3*sin(travel*18.-time*4.))*(.42+.12*power);
+          p=disk(vec3(cos(spin)*radius,0.,sin(spin)*radius))+vec3(-.16,1.,-.28)*height*tint.x;
+          size*=(.46+.22*power)*(1.-smoothstep(.58+.18*power,1.,travel))*smoothstep(0.,.045,travel);
+          emission=mix(vec3(1.5,1.7,2.),vec3(.19,.36,1.3),data.z)*(.115+power*power*1.35);
+        } else {
+          float age=eruptionAge(time+tint.w);
+          // Stagger lifetimes instead of stopping the entire arch at its peak.
+          // Each cube makes one continuous pass from beneath one foot to the other.
+          float flight=(age+5.-4.8*data.x)/(4.8+.55*data.z);
+          if(flight<=0. || flight>=1.) { gl_Position=vec4(2.,2.,2.,1.); return; }
+          float arc=flight*3.14159;
+          float crest=sin(arc);
+          float drift=.22*sin(time*.24+tint.w);
+          vec3 axis=vec3(normalize(tint.xy+drift*vec2(-tint.y,tint.x)),-.16);
+          vec3 tangent=vec3(-axis.y,axis.x,0.);
+          float height=crest*(1.86+.28*data.y+.12*sin(data.y*7.+arc*4.-time));
+          vec3 loop=axis*(2.14+height)+tangent*cos(arc)*(.97+.13*data.y);
+          loop.z+=.18*data.z+.19*sin(arc*3.+data.y+time);
+          p=vec3(-4.7,1.8,0.)+loop;
+          if(tint.w==0. && data.x>.4) {
+            // The trailing strands peel off over the crest and meet the moving stream.
+            float tear=smoothstep(.43,.98,flight);
+            float u, join, angle;
+            float travel=max(.015,(age-1.5)*.065+.035*data.z);
+            vec3 target=streamPoint(vec3(data.x,.55*data.y,arc),travel,time,u,join,angle);
+            p=mix(p,target,tear);
+            p.xy+=vec2(3.4,2.6)*tear*(1.-tear);
+            size*=1.-smoothstep(.93,1.,flight);
+          }
+          emission=vec3(1.65,.24,.035)+vec3(.25,.62,.32)*(1.-abs(data.y));
+        }
+      } else if(type>5.5) {
+        // Thin-lens deflection in the plane through the hole, cached with the sky.
+        vec3 lens=vec3(5.3,-.45,0.)-eye;
+        vec3 ray=p-eye;
+        float depth=dot(ray,lens)/dot(lens,lens);
+        vec3 offset=ray/depth-lens;
+        float r2=max(dot(offset,offset),.0001);
+        float bend=.5*(sqrt(1.+9./r2)-1.)*(1.-smoothstep(6.,25.,r2));
+        p+=offset*depth*bend;
+        size*=1.+min(bend,.6);
       }
       if(type>.5 && type<1.5 && egress>0.) {
         // Surface turbulence stays on the star, not in the stream's world space.
@@ -181,7 +251,7 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       // Mirror three indexed faces into the octant facing the eye; never submit the other half.
       vec3 localEye=transpose(rotation)*(eye-p);
       vec3 sides=step(vec3(0.),localEye)*2.-1.;
-      if(type>5.5 && tint.w<4.5) {
+      if(type==6. && tint.w<4.5) {
         // Keep distant stars at least 1.25 screen pixels wide, without inflating nebulae.
         float depth=(vp*vec4(p,1.)).w;
         size=max(size,depth*starScale);
@@ -201,6 +271,7 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       if(type<.5) shade=diskShade;
       if(type>3.5) shade=1.;
       if(type>5.5) shade=tint.w>5.5 ? .55+top*.45 : 1.;
+      if(type>6.5) shade=.62+top*.55;
       shade=mix(shade,diskShade,merge);
       shade=mix(shade,1.,egress);
       vColor*=shade;
@@ -333,7 +404,10 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       nextPositionPhase=vec4(offset,phase);
       nextVelocityMode=vec4(velocity,mode);
       nextRecovery=wake;
-      gl_Position=vec4(0.);
+      // Sample only on entry, never on subsequent orbits.
+      bool landed=mode==3. && velocityMode.w!=3. && fract(data.x*103.)<.14;
+      gl_PointSize=1.;
+      gl_Position=vec4(landed ? 0. : 2.,0.,0.,1.);
     }`;
   const sphereVertex = `#version 300 es
     precision highp float;
@@ -355,6 +429,21 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     precision highp float;
     out vec2 uv;
     void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;gl_Position=vec4(p*2.-1.,0.,1.);}`;
+  // R accumulates arrivals, B follows them gradually. G tracks the outgoing wave.
+  const feedingFragment = `#version 300 es
+    precision highp float;
+    uniform highp sampler2D previous;
+    uniform vec3 ticks;
+    out vec4 color;
+    void main(){
+      vec4 state=round(texelFetch(previous,ivec2(0),0)*255.);
+      state.g=max(0.,state.g-ticks.x);
+      if(state.b>=state.r) state.r=max(0.,state.r-ticks.y);
+      state.b=min(state.r,state.b+ticks.z);
+      // The 2.4s wave finishes before the next four-second charge can peak.
+      if(state.b>=255.) state=vec4(0.,240.,0.,0.);
+      color=state/255.;
+    }`;
   const blurWeights = Array.from({ length: 19 }, (_, i) => Math.exp(-((i - 9) ** 2) / 24));
   const blurWeightSum = blurWeights.reduce((sum, weight) => sum + weight, 0);
   // Hardware bilinear pairs matching the same sigma = 1.5 * sqrt(12) texel Gaussian in fewer taps.
@@ -416,14 +505,32 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     in vec2 uv;
     uniform sampler2D image;
     uniform sampler2D glow;
+    uniform highp sampler2D feeding;
+    uniform vec2 hole;
     uniform vec3 star;
     uniform vec2 resolution;
     out vec4 color;
+    float wave(float radius,float remaining) {
+      float age=1.-remaining*255./240.;
+      // Alternating compression and expansion, with two weaker trailing ripples.
+      vec3 x=(radius-age*1.36+vec3(0.,.115,.215))/.052;
+      vec3 displacement=x*exp(-x*x);
+      return dot(displacement,vec3(1.,.46,.2))*smoothstep(0.,.04,age)*(1.-smoothstep(.91,1.,age));
+    }
     void main(){
-      vec4 base=texture(image,uv);
-      vec3 bloom=texture(glow,uv).rgb*.9;
+      vec2 sampleUV=uv;
+      float remaining=texelFetch(feeding,ivec2(0),0).g;
+      if(remaining>0.) {
+        vec2 delta=uv-hole;
+        float reach=length(max(hole,1.-hole)*resolution);
+        float radius=length(delta*resolution)/reach;
+        float shift=wave(radius,remaining);
+        sampleUV+=delta*(.054*shift/max(radius,.05));
+      }
+      vec4 base=texture(image,sampleUV);
+      vec3 bloom=texture(glow,sampleUV).rgb*.9;
       vec3 c=base.rgb+bloom*mix(.045,1.,base.a);
-      float r=length((uv-star.xy)*resolution)/star.z;
+      float r=length((sampleUV-star.xy)*resolution)/star.z;
       float atmosphere=smoothstep(.96,1.04,r)*(.38*exp(-max(r-1.,0.)*7.)+.10*exp(-max(r-1.,0.)*2.8));
       c+=vec3(1.,.29,.035)*atmosphere;
       c=vec3(1.)-exp(-c*1.32);
@@ -444,21 +551,31 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     [simulationVertex, `#version 300 es
       precision mediump float;
       out vec4 color;
-      void main(){color=vec4(0.);}`, ["nextPositionPhase", "nextVelocityMode", "nextRecovery"]],
+      void main(){color=vec4(1./255.,0.,0.,0.);}`, ["nextPositionPhase", "nextVelocityMode", "nextRecovery"]],
     [sphereVertex, sphereFragment],
     [screenVertex, blurExtractFragment],
     [screenVertex, blurLinearFragment],
     [screenVertex, screenFragment],
     [backgroundCopyVertex, backgroundCopyFragment],
+    [vertex(7), fragment],
+    [screenVertex, feedingFragment],
   ]);
   function wrapVoxel(p) {
     return { program: p, vp: loc(p, "vp"), time: loc(p, "time"), eye: loc(p, "eye"), edgeColor: loc(p, "edgeColor"), starScale: loc(p, "starScale"), phaseOffset: loc(p, "phaseOffset") };
   }
   const [diskVoxels, starVoxels, voxels, surfaceVoxels, lensedVoxels, backdrop, ejectaVoxels] = compiled.slice(0, 7).map(wrapVoxel);
   const simulation = compiled[7], shadow = compiled[8], blur = [compiled[9], compiled[10]], composite = compiled[11], backgroundCopy = compiled[12];
+  const outflowVoxels = wrapVoxel(compiled[13]);
+  const feeding = compiled[14], ticks = loc(feeding, "ticks");
+  gl.useProgram(outflowVoxels.program);
+  gl.uniform1i(loc(outflowVoxels.program, "feeding"), 2);
+  gl.useProgram(feeding);
+  gl.uniform1i(loc(feeding, "previous"), 2);
   const simulationUniforms = Object.fromEntries(["vp", "time", "dt", "phaseOffset", "viewport", "strokeCount", "strokes", "strokeSpeeds"].map((name) => [name, loc(simulation, name)]));
   const uniforms = { shadowVP: loc(shadow, "vp"), eye: loc(shadow, "eye"), direction: blur.map((p) => loc(p, "direction")), star: loc(composite, "star"), resolution: loc(composite, "resolution") };
   gl.useProgram(composite);
+  const hole = loc(composite, "hole");
+  gl.uniform1i(loc(composite, "feeding"), 2);
   gl.uniform1i(loc(composite, "glow"), 1);
   let seed = 813;
   function random() {
@@ -579,6 +696,17 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     surface.push(phase, azimuth, random() * Math.PI * 2, 0.025 + random() * 0.035, 1.1 + heat * 0.35, 0.38 + heat * 0.23, 0.035 + heat * 0.08, 3);
     surfaceMotion.push(1 / (10 + random() * 9), origin, 0.015 + patch * 0.055, 0);
   }
+  // Nearly aligned with the hole so parallax sweeps the core around the lens.
+  galaxy(10.6, -7.7, -16, 2.4, 0.45, 0.65);
+  const outflow = [];
+  for (const [x, y, delay] of [[0.64, 0.77, 0], [-0.68, -0.73, 8], [0.38, -0.925, 14]]) {
+    for (let i = 0; i < 1250; i++) {
+      outflow.push(random(), random() * 2 - 1, random() * 2 - 1, 0.023 + random() * 0.047, x, y, 0, delay);
+    }
+  }
+  for (let i = 0; i < 2900; i++) {
+    outflow.push(random(), random() * Math.PI * 2, random(), 0.035 + random() * 0.058, i % 2 ? 1 : -1, 0, 0, -1);
+  }
   function voxelVAO(dataBuffer, offset = 0) {
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -596,6 +724,7 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   const starVAO = voxelVAO(instanceBuffer, diskCount);
   const lensedVAO = voxelVAO(instanceBuffer, diskCount + starCount);
   const backgroundVAO = voxelVAO(buffer(background));
+  const outflowVAO = voxelVAO(buffer(outflow));
   const surfaceVAO = voxelVAO(buffer(surface));
   buffer(surfaceMotion);
   attribute(4, 4, 16, 0, 1);
@@ -636,9 +765,8 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   const feedback = gl.createTransformFeedback();
   let streamState = 0;
   let hasEjecta = false;
-  let simActive = false;
   let simSyncedElapsed = 0;
-  let lastStrokeElapsed = -100;
+  let simulateUntil = 0;
   let ejectaIdleFrames = 0;
   let ejectaQuery = null;
   const sphere = [], sphereIndices = [];
@@ -663,6 +791,14 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   buffer(sphere);
   attribute(0, 3, 12, 0);
   const screenVAO = gl.createVertexArray();
+  const fuel = [0, 1].map(() => {
+    const texture = gl.createTexture(), framebuffer = gl.createFramebuffer();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    return { texture, framebuffer };
+  });
   const framebuffer = gl.createFramebuffer();
   const texture = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -817,12 +953,13 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     eyeVec[1] = 0.8 + distance * 0.38 + smoothPointer[1] * 1.6;
     eyeVec[2] = 0.15 + distance * 0.925;
     const vp = viewProjection(eyeVec, aspect);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, fuel[streamState].texture);
     if (dt > 0) {
       const strokeCount = strokes.length;
       if (strokeCount > 0) {
         hasEjecta = true;
-        simActive = true;
-        lastStrokeElapsed = elapsed;
+        simulateUntil = elapsed + 16;
         ejectaIdleFrames = 0;
         for (let i = 0;i < strokeCount; i++) {
           const { from, to, dt: sdt } = strokes[i];
@@ -838,10 +975,9 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       } else if (hasEjecta) {
         ejectaIdleFrames++;
       }
-      // Once undisturbed for a full stream cycle (1/0.065 ≈ 15.4s) with no ejecta, pause TF simulation.
-      if (simActive && !hasEjecta && elapsed - lastStrokeElapsed > 16)
-        simActive = false;
-      if (simActive) {
+      // Allow both the stream gaps and the last disk charge to recover before sleeping.
+      if (hasEjecta) simulateUntil = Math.max(simulateUntil, elapsed + 11);
+      if (elapsed <= simulateUntil) {
         const catchup = (elapsed - dt - simSyncedElapsed) * 0.065;
         gl.useProgram(simulation);
         gl.uniformMatrix4fv(simulationUniforms.vp, false, vp);
@@ -857,14 +993,29 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         gl.bindVertexArray(simulationVAOs[streamState]);
         gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, feedback);
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, streamStates[1 - streamState]);
-        gl.enable(gl.RASTERIZER_DISCARD);
+        // Add arrivals during the existing feedback pass; never read particles back to JS.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fuel[streamState].framebuffer);
+        gl.viewport(0, 0, 1, 1);
+        gl.disable(gl.DEPTH_TEST);
+        gl.disable(gl.DITHER);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE);
         gl.beginTransformFeedback(gl.POINTS);
         gl.drawArrays(gl.POINTS, 0, streamCount);
         gl.endTransformFeedback();
-        gl.disable(gl.RASTERIZER_DISCARD);
+        gl.disable(gl.BLEND);
         gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
         gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
         streamState = 1 - streamState;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fuel[streamState].framebuffer);
+        gl.useProgram(feeding);
+        gl.uniform3f(ticks, Math.floor(elapsed * 100) - Math.floor((elapsed - dt) * 100),
+          Math.floor(elapsed * 40) - Math.floor((elapsed - dt) * 40),
+          Math.floor(elapsed * 64) - Math.floor((elapsed - dt) * 64));
+        gl.bindVertexArray(screenVAO);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.enable(gl.DITHER);
+        gl.bindTexture(gl.TEXTURE_2D, fuel[streamState].texture);
         simSyncedElapsed = elapsed;
       }
       strokes.length = 0;
@@ -902,6 +1053,7 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     drawVoxels(starVoxels, starVAO, starCount, vp, eyeVec);
     drawVoxels(surfaceVoxels, surfaceVAO, surface.length / 8, vp, eyeVec);
     drawVoxels(lensedVoxels, lensedVAO, lensedCount, vp, eyeVec);
+    drawVoxels(outflowVoxels, outflowVAO, outflow.length / 8, vp, eyeVec);
     drawVoxels(voxels, streamVAOs[streamState], streamCount, vp, eyeVec, streamPhaseOffset);
     if (ejectaQuery && gl.getQueryParameter(ejectaQuery, gl.QUERY_RESULT_AVAILABLE)) {
       const anyVisible = gl.getQueryParameter(ejectaQuery, gl.QUERY_RESULT);
@@ -953,6 +1105,9 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, bloomTargets[1].texture);
+    const hw = 5.3 * vp[3] - 0.45 * vp[7] + vp[15];
+    gl.uniform2f(hole, (5.3 * vp[0] - 0.45 * vp[4] + vp[12]) / hw * 0.5 + 0.5,
+      (5.3 * vp[1] - 0.45 * vp[5] + vp[13]) / hw * 0.5 + 0.5);
     const cx = -4.7 * vp[0] + 1.8 * vp[4] + vp[12];
     const cy = -4.7 * vp[1] + 1.8 * vp[5] + vp[13];
     const cw = -4.7 * vp[3] + 1.8 * vp[7] + vp[15];
@@ -975,22 +1130,22 @@ function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cube
 function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cubeBuffer, cubeIndexBuffer: indexBuffer, cubeIndices: indices, multiply }) {
   const lighting = `
     float hash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+    float bell(float x) { return exp(-x*x); }
+    // Aim at the illuminated half of the visible disk, including in portrait.
+    vec3 lightSource() { return eye+(moonPosition+vec3(21.,26.,0.)-eye)*2.9; }
     vec3 shade() {
-      vec3 moonLight=eye+(moonPosition+vec3(20.,28.,0.)-eye)*2.9;
+      vec3 moonLight=lightSource();
       vec3 towardMoon=normalize(moonLight-center);
-      float moonVisible=smoothstep(-52.,-8.,moonPosition.y);
-      float light=max(dot(face,towardMoon),0.)*moonVisible;
-      float ambient=.11+.25*moonVisibility;
-      vec3 c=albedo*(.16+max(face.y,0.)*.28+light*.58);
+      float moonVisible=smoothstep(0.,.55,moonVisibility);
+      vec3 c=albedo;
       if(kind==0.) {
-        float wet=1.-smoothstep(.1,.65,center.y);
-        c*=mix(1.,.48,wet);
-        c+=albedo*.12*max(face.z,0.);
+        float wet=1.-smoothstep(-.14,.35,center.y);
+        float top=max(face.y,0.);
         float pathX=eye.x+(center.z-eye.z)*(moonLight.x-eye.x)/(moonLight.z-eye.z);
-        float path=exp(-pow((center.x-pathX)/2.3,2.));
-        c+=vec3(.026,.038,.052)*path*wet*max(face.y,0.)*moonVisible;
-        // A soft foreground band shares the sky bounce without a large exposure swing.
-        c*=mix(1.,.70+ambient,smoothstep(-.5,3.5,center.z));
+        float path=bell((center.x-pathX)/2.6);
+        c*=vec3(.65,.84,1.12)*(.19+top*(.13+.14*moonVisible))*(1.-.42*wet);
+        c+=vec3(.065,.102,.15)*path*wet*top*moonVisible*(.55+.65*hash(center.xz));
+        c*=1.-.48*smoothstep(1.,10.,center.z);
       }
       if(kind==2.) {
         // A few ragged patches on upward faces, anchored before responsive framing.
@@ -1007,20 +1162,21 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         // Soften the lighting increase above the resting moon's visibility.
         float cliffVisibility=moonVisibility-.30*max(moonVisibility-.40,0.);
         c=stone*(.11+.08*max(face.y,0.)+cliffVisibility*(beachBounce*(.25+.24*max(face.y,0.))+.58*diffuse));
-        c*=1.30*(.60+.40*smoothstep(-9.,-4.,center.z));
+        c*=vec3(1.22,1.46,1.72)*(.72+.28*smoothstep(-9.,-4.,center.z));
       }
       if(kind==3.) {
         vec3 n=normalize((center-moonPosition)/vec3(1.,1.,.22));
-        float sun=max(dot(n,normalize(vec3(1.,.04,.015))),0.);
-        c=albedo*pow(sun,.52)*.68*(.92+.08*max(face.z,0.));
-        c=mix(vec3(.018,.031,.050),c,smoothstep(0.,.08,sun));
+        float sun=max(dot(n,normalize(vec3(1.,.12,.16))),0.);
+        c=albedo*vec3(1.46,1.58,1.8)*pow(sun,.38)*(.9+.1*max(face.z,0.));
+        c=mix(vec3(.058,.093,.144)*(.72+.28*n.z),c,smoothstep(0.,.11,sun));
       }
-      if(kind==4.) c=albedo*(.55+.45*max(face.y,0.));
+      if(kind==4.) c=albedo*(.28+.32*max(face.y,0.));
       if(kind==5.) {
         vec4 screen=vp*vec4(center,1.), horizon=vp*vec4(0.,0.,-1800.,1.);
         vec2 uv=screen.xy/screen.w*.5+.5;
         float altitude=max(0.,uv.y-(horizon.y/horizon.w*.5+.5));
-        c=albedo*smoothstep(.02,.65,altitude+(1.-uv.x)*.28);
+        float twinkle=.83+.17*sin(time*(1.+albedo.r*2.)+center.x);
+        c=albedo*twinkle*smoothstep(.01,.47,altitude);
       }
       if(kind==6.) c=albedo*(.45+.55*max(face.y,0.));
       return c;
@@ -1046,6 +1202,14 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     uniform float framing;
     uniform float starScale;
     uniform highp sampler2D obstacles;
+    uniform highp sampler2D plankton;
+    uniform float lastTrail;
+    uniform float bloom;
+    uniform vec2 burst;
+    uniform vec4 meteor;
+    uniform float meteorAge;
+    uniform float horizon;
+    uniform vec3 reflection;
     out vec3 world;
     flat out vec3 face;
     out vec3 local;
@@ -1061,11 +1225,12 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     out vec3 waterFront;
     flat out float foam;
     flat out float coast;
+    flat out float luminescence;
     ${lighting}
-    float swell(vec2 p) {
-      return sin(p.y*.58-time*.48+.55*sin(p.x*.18)+.20*sin(p.x*.57))*.60
-        +sin(p.y*1.47-time*.98+p.x*.11)*.16
-        +sin(p.x*2.1+p.y*2.4-time*.63)*.12;
+    float swell(vec2 p,float t) {
+      return sin(p.y*.58-t*.48+.55*sin(p.x*.18)+.20*sin(p.x*.57))*.60
+        +sin(p.y*1.47-t*.98+p.x*.11)*.16
+        +sin(p.x*2.1+p.y*2.4-t*.63)*.12;
     }
     vec3 obstacle(vec2 p) {
       ivec2 cell=ivec2(floor((p-vec2(-36.,-40.))/.12));
@@ -1083,7 +1248,36 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       vec3 dimensions=scale;
       foam=0.;
       coast=0.;
+      luminescence=0.;
       bool visible=true;
+      if(kind==7.) {
+        // Each cube and its soft halo share a launch point on the moving swell.
+        float id=float(gl_InstanceID/2);
+        vec2 seed=vec2(id,burst.y);
+        float u=hash(seed+1.), farSea=hash(seed+2.), power=hash(seed+3.);
+        float depth=eye.z+10.+82.*farSea*farSea;
+        float age=burst.x-1.1*(1.-farSea)-1.35*hash(seed+4.);
+        float life=age/(2.1+2.6*power);
+        if(age<0.||life>=1.) { gl_Position=vec4(2.,2.,2.,1.); return; }
+        p.xz=vec2((2.*u-1.)*depth/vp[0][0],eye.z-depth);
+        p.y=swell(p.xz,time-age)-.12;
+        p.y+=depth*(.08+.34*power)*life*(1.6-.6*life);
+        p.x+=depth*life*(.075*sin(age*1.7+farSea*8.)+.05*(u-.5));
+        float size=depth*starScale*(.7+1.8*hash(seed+5.))*(1.15-.65*farSea);
+        float light=smoothstep(0.,.18,age)*(1.-smoothstep(.52,1.,life));
+        litColor=mix(vec3(.02,.95,.65),vec3(.35,.8,1.),power)*light;
+        local=position;
+        if(gl_InstanceID%2==0) {
+          vec3 sides=step(vec3(0.),eye-p)*2.-1.;
+          face=normal*sides;
+          gl_Position=vp*vec4(p+position*sides*size,1.);
+          litColor*=.65+.55*normal.y+.23*normal.z;
+        } else {
+          luminescence=1.;
+          gl_Position=vp*vec4(p+vec3(position.xy*size*7.,0.),1.);
+        }
+        return;
+      }
       if(kind==1.&&simulate) {
         // Static bed contacts are resolved once on resize, not for every cube vertex.
         vec3 rock=contact;
@@ -1096,10 +1290,10 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         float curl=breaking(front);
         // A long back and a steep shoreward face lead into an overturning lip.
         float width=shore<front ? 1.6 : .32+collapse;
-        float ridge=exp(-pow((shore-front)/width,2.));
+        float ridge=bell((shore-front)/width);
         float offshore=1.-smoothstep(-12.,-3.,shore);
         float ragged=1.+.20*sin(p.x*4.1+p.z*3.4-time*.8);
-        float h=swell(p.xz+vec2(0.,rock.y))*mix(.15,1.,offshore)*(1.-coast)
+        float h=swell(p.xz+vec2(0.,rock.y),time)*mix(.15,1.,offshore)*(1.-coast)
           +ridge*(.18+.40*curl)*ragged*(1.-collapse)*smoothstep(-9.,-7.5,front);
         float quantum=mix(.07,.24,offshore);
         float level=h/quantum;
@@ -1118,8 +1312,8 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         dimensions.y=min(scale.y,(top-ground)/data.w);
         p.y=top-dimensions.y*data.w*.5;
         foam=ridge*curl*smoothstep(-4.5,-2.5,front)
-          +wet*(.52+.42*exp(-pow((washShore-runup)/.60,2.)))
-          +.85*exp(-pow(rock.z/.4,2.))*smoothstep(-.08,.28,h)*(1.-coast);
+          +wet*(.52+.42*bell((washShore-runup)/.60))
+          +.85*bell(rock.z/.4)*smoothstep(-.08,.28,h)*(1.-coast);
         if(coast>=1.) foam*=smoothstep(0.,.12,rock.z);
         waterShape=vec4(p,dimensions.y);
         waterSurface=vec3(foam,coast,visible ? 1. : 0.);
@@ -1127,29 +1321,49 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
           center=vec3(p.x,p.y+dimensions.y*data.w*.5,p.z);
           albedo=tint.rgb;
           // Evaluate shared view/moon/fog terms once per column, then shade the 3 visible faces.
-          vec3 moonLight=eye+(moonPosition+vec3(20.,28.,0.)-eye)*2.9;
+          vec3 moonLight=lightSource();
           vec3 towardMoon=normalize(moonLight-center);
-          float moonVisible=smoothstep(-52.,-8.,moonPosition.y);
+          float moonVisible=smoothstep(0.,.55,moonVisibility);
           float distance=eye.z-center.z;
           float pathX=eye.x+(center.z-eye.z)*(moonLight.x-eye.x)/(moonLight.z-eye.z);
-          float path=exp(-pow((center.x-pathX)/(.9+distance*.038),2.));
+          float path=bell((center.x-pathX)/(1.35+distance*.048));
           float viewElevation=normalize(eye-center).y;
-          path*=moonVisible*(.18+.82*exp(-pow((viewElevation-towardMoon.y)/.14,2.)));
+          path*=moonVisible*(.32+.68*bell((viewElevation-towardMoon.y)/.17));
           float grain=.55+.45*hash(center.xz);
-          float glint=smoothstep(.15,.55,center.y)*grain;
-          vec3 glintColor=vec3(.23,.29,.34)*path*(.08+glint);
+          float glint=smoothstep(.03,.55,center.y)*grain;
+          vec3 glintColor=vec3(.58,.78,1.)*path*(.09+glint);
           float expDist=exp(-distance*.002);
-          vec3 eastGlow=vec3(.006,.002,.010)*smoothstep(0.,100.,center.x)*expDist;
+          vec3 eastGlow=vec3(.02,.006,.023)*smoothstep(.08,.74,center.x/distance)*expDist;
           float fog=1.-expDist;
-          vec3 horizonRim=vec3(.045,.060,.075)*exp(-pow((distance-1800.)/140.,2.))*(.20+.80*path);
-          vec3 fogColor=vec3(.009,.019,.032);
+          vec3 horizonRim=vec3(.05,.09,.14)*bell((distance-1800.)/140.)*(.20+.80*path);
+          vec3 fogColor=vec3(.014,.032,.061)+vec3(.08,.12,.17)*path;
           float lTop=max(towardMoon.y,0.)*moonVisible;
           float lSide=max(p.x<0. ? towardMoon.x : -towardMoon.x,0.)*moonVisible;
           float lFront=max(towardMoon.z,0.)*moonVisible;
-          vec3 baseSide=albedo*.16+glintColor*.12+eastGlow;
-          waterTop=(mix(albedo*(.43+.12*lTop)+glintColor+eastGlow,fogColor,fog)+horizonRim)*1.25;
+          vec3 baseSide=albedo*.24+glintColor*.18+eastGlow;
+          waterTop=(mix(albedo*(.63+.12*lTop)+glintColor+eastGlow,fogColor,fog)+horizonRim)*1.25;
           waterSide=(mix(baseSide+albedo*(.12*lSide),fogColor,fog)+horizonRim)*1.25;
           waterFront=(mix(baseSide+albedo*(.12*lFront),fogColor,fog)+horizonRim)*1.25;
+          float spark=hash(center.zx*1.35)*(.87+.13*sin(time*5.+p.x*19.+p.z*17.));
+          float colony=smoothstep(.18,.86,sin(p.x*1.4+time*.72)*cos(p.z*1.7-time*.66));
+          float glow=foam*colony*.95;
+          vec4 clip=vp*vec4(center,1.);
+          vec2 uv=clip.xy/clip.w*.5+.5;
+          if(reflection.z>0.) {
+            vec2 delta=(uv-reflection.xy)*vec2(vp[1][1]/vp[0][0],1.);
+            waterTop+=vec3(.09,.14,.21)*reflection.z*grain*bell(delta.x/.013)*bell(delta.y/.036);
+          }
+          if(time-lastTrail<1.8 && p.z> -110.) {
+            // Sample the previous positions of plankton carried toward the beach.
+            vec2 drift=vec2(.003*sin(p.z+time),-.007-.003*sin(p.x*2.+time));
+            float stamp=texture(plankton,uv).r;
+            float age=clamp(time-stamp,0.,1.);
+            stamp=texture(plankton,uv-drift*age).r;
+            glow+=.48*(1.-smoothstep(0.,1.8,time-stamp));
+          }
+          luminescence=glow*(.11+.9*smoothstep(.6,.99,spark));
+          luminescence+=bloom*(.08+.12*grain+.22*colony+.58*spark*spark)*(1.-.55*coast)*(.58+.42*glint)*expDist;
+          waterSurface.z+=luminescence;
         } else {
           waterTop=vec3(0.);
           waterSide=vec3(0.);
@@ -1161,6 +1375,7 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       if(kind==1.&&!simulate) {
         p=waterShapeIn.xyz; dimensions.y=waterShapeIn.w;
         foam=waterSurfaceIn.x; coast=waterSurfaceIn.y; visible=waterSurfaceIn.z>.5;
+        luminescence=max(0.,waterSurfaceIn.z-1.);
       }
       if(kind==6.) {
         float u=p.z, shore=p.y;
@@ -1175,6 +1390,7 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
         visible=curl>.08&&obstacle(p.xz).x<min(p.y-dimensions.y*data.w*.5,-.1);
       }
       if(kind==3.) p+=moonPosition;
+      if(kind==4.) p.x+=sin(time*.016+p.z*.02)*16.;
       if(kind==2.||kind==4.) p.x*=framing;
       center=p;
       if(kind==1.) center.y+=dimensions.y*data.w*.5;
@@ -1194,7 +1410,17 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       gl_Position=visible ? vp*vec4(world,1.) : vec4(2.,2.,2.,1.);
       // Push celestial depth beyond the sea without changing angular size or cube relief.
       if(kind==3.) gl_Position=vp*vec4(eye+(world-eye)*2.9,1.);
-      if(kind==5.) gl_Position.z=gl_Position.w*.9999999;
+      if(kind==4.||kind==5.) gl_Position.z=gl_Position.w*.9999999;
+      if(kind==5. && meteorAge>=0.) {
+        float tail=float(gl_InstanceID)/40.;
+        float t=meteorAge-tail*.16;
+        vec2 uv=meteor.xy+t*meteor.zw;
+        float heat=(1.-tail)*smoothstep(0.,.09,t)*(1.-smoothstep(.3,.72,t));
+        if(t<0.||uv.y<horizon||heat<=0.) { gl_Position=vec4(2.,2.,2.,1.); return; }
+        vec2 pixel=vec2(vp[0][0],vp[1][1])*starScale;
+        gl_Position=vec4(uv*2.-1.+position.xy*pixel*(.5+heat*.6),.9999998,1.);
+        litColor=vec3(.36,.45,.58)*heat;
+      }
     }`;
   const fragment = (type, opaque = false) => `#version 300 es
     precision highp float;
@@ -1206,12 +1432,17 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     const float kind=${type}.;
     flat in float foam;
     flat in float coast;
+    flat in float luminescence;
     uniform vec3 moonPosition;
     uniform vec3 eye;
     out vec4 color;
     float hash(vec2 p) { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
     void main() {
       vec3 c=litColor;
+      if(kind==7. && luminescence>0.) {
+        color=vec4(c*.22*exp(-dot(local.xy,local.xy)*19.),1.);
+        return;
+      }
       if(kind==1.) {
         if(coast>=1. || foam>.001) {
           float top=max(face.y,0.);
@@ -1228,6 +1459,7 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
             c=mix(c,whitewater,froth);
           }
         }
+        c+=vec3(.015,.92,.84)*luminescence*(.52+.48*max(face.y,0.));
       }
       if(kind==3.) {
         // Keep the sea opaque even between the voxel columns beside a rock.
@@ -1237,6 +1469,10 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       float edge=max(edges.x,max(edges.y,edges.z));
       if(kind!=5.) c*=1.-smoothstep(.43,.50,edge)*(kind==3. ? .015 : .10);
       color=vec4(pow(c,vec3(.78)),1.);
+      // Cache exposure to the glowing sea in alpha so the beach needn't be redrawn.
+      if(kind==0.) color.a=(.36+.4*max(face.y,0.))*exp(-max(0.,center.z+3.)*.44);
+      if(kind==2.) color.a=(.12+.72*max(0.,-face.x*sign(center.x))+.24*max(0.,face.y))*exp(-abs(center.y)*.52);
+      if(kind==3.) color.a=0.;
     }`;
   const screenVertex = `#version 300 es
     out vec2 uv;
@@ -1257,24 +1493,28 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       float dusk=pow(smoothstep(.43,1.08,uv.x),1.4)*exp(-altitude*13.);
       c+=vec3(.15,.042,.13)*dusk;
       float d=length((uv-moonScreen)*vec2(aspect,1.));
-      c+=vec3(.006,.009,.012)*exp(-d*24.);
+      c+=vec3(.24,.39,.61)*exp(-d*16.)+vec3(.036,.07,.13)*exp(-d*4.);
       if(uv.y<horizon) c=vec3(.006,.013,.022);
       // A fine horizon rim separates the celestial silhouette from its reflection.
       c+=vec3(.014,.024,.034)*exp(-abs(uv.y-horizon)*1000.);
       c*=1.-.22*length((uv-.5)*vec2(1.,.8));
-      color=vec4(pow(c,vec3(.86)),1.);
+      color=vec4(pow(c,vec3(.86)),exp(-altitude*16.));
     }`;
   const restoreFragment = `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D staticColor;
     uniform sampler2D staticDepth;
+    uniform float bloom;
     out vec4 color;
     void main() {
       color=texture(staticColor,uv);
+      color.rgb+=vec3(.003,.118,.109)*color.a*bloom;
+      color.a=1.;
       gl_FragDepth=texture(staticDepth,uv).r;
     }`;
-  const uniformNames = ["vp", "time", "moonPosition", "moonVisibility", "eye", "framing", "starScale", "obstacles"];
+  const uniformNames = ["vp", "time", "moonPosition", "moonVisibility", "eye", "framing", "starScale", "obstacles",
+    "plankton", "lastTrail", "bloom", "burst", "meteor", "meteorAge", "horizon", "reflection"];
   const programSpecs = [];
   for (let type = 0;type < 7; type++)
     programSpecs.push([vertex(type), fragment(type, type === 1)]);
@@ -1285,6 +1525,7 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     void main() { color=vec4(0.); }`, ["waterShape", "waterSurface", "waterTop", "waterSide", "waterFront"]]);
   programSpecs.push([screenVertex, skyFragment]);
   programSpecs.push([screenVertex, restoreFragment]);
+  programSpecs.push([vertex(7), fragment(7)]);
   const compiled = compilePrograms(programSpecs);
   const wrapMaterial = (shader) => ({
     shader,
@@ -1293,10 +1534,19 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   const materials = compiled.slice(0, 7).map(wrapMaterial);
   const washMaterial = wrapMaterial(compiled[7]);
   const waveProgram = compiled[8];
-  const waveUniforms = Object.fromEntries(["time", "moonPosition", "eye"].map((n) => [n, gl.getUniformLocation(waveProgram, n)]));
+  const waveUniforms = wrapMaterial(waveProgram).uniforms;
+  const plankton = gl.createTexture();
+  const trail = new Float32Array(256 * 128);
+  gl.bindTexture(gl.TEXTURE_2D, plankton);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, 256, 128);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   const sky = compiled[9];
   const skyUniforms = Object.fromEntries(["moonScreen", "aspect", "horizon"].map((n) => [n, gl.getUniformLocation(sky, n)]));
   const restoreProgram = compiled[10];
+  const restoreBloom = gl.getUniformLocation(restoreProgram, "bloom");
   gl.useProgram(restoreProgram);
   gl.uniform1i(gl.getUniformLocation(restoreProgram, "staticColor"), 1);
   gl.uniform1i(gl.getUniformLocation(restoreProgram, "staticDepth"), 2);
@@ -1511,6 +1761,12 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   attribute(9, 3, 64, 40, 1);
   attribute(10, 3, 64, 52, 1);
   const wash = { ...washMaterial, vao: gl.createVertexArray(), count: 0 };
+  const motes = { ...wrapMaterial(compiled[11]), vao: gl.createVertexArray() };
+  gl.bindVertexArray(motes.vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
+  attribute(0, 3, 24, 0);
+  attribute(1, 3, 24, 12);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
   const screenVAO = gl.createVertexArray();
   const staticTarget = { framebuffer: gl.createFramebuffer(), color: gl.createTexture(), depth: gl.createTexture() };
   for (const tex of [staticTarget.color, staticTarget.depth]) {
@@ -1827,6 +2083,57 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   let lastPointer = null, moonHit = null;
   let cachedAspect = 1, cachedFramingUniform = 1, cachedHorizonY = 0.5;
   let rectLeft = 0, rectTop = 0, rectWidth = 1, rectHeight = 1;
+  let lastTrail = -10, trailDirty = false;
+  let drawingTime = 0, charge = 0, burstStart = -10;
+  let meteor = null, nextMeteor = 19;
+  function shoot(x, y, vx, vy) {
+    meteor = { x, y, vx, vy, start: elapsed };
+    nextMeteor = elapsed + 20 + random() * 22.5;
+  }
+  function updateSky() {
+    if (elapsed >= nextMeteor) {
+      const direction = random() < .5 ? 1 : -1;
+      const x = .12 + random() * .46;
+      shoot(direction > 0 ? x : 1 - x, .77 + random() * .22,
+        direction * (.43 + .18 * random()) / cachedAspect, -.22 - .14 * random());
+    }
+    if (meteor && elapsed - meteor.start >= .88) meteor = null;
+    if (meteor) {
+      const age = elapsed - meteor.start;
+      const altitude = meteor.y + meteor.vy * age - cachedHorizonY;
+      const light = altitude > 0 ? Math.max(0, Math.min(1, age / .09, (.72 - age) / .42)) : 0;
+      gl.uniform3f(waveUniforms.reflection, meteor.x + meteor.vx * age, cachedHorizonY - altitude * .48, light);
+    } else {
+      gl.uniform3f(waveUniforms.reflection, 0, 0, 0);
+    }
+  }
+  function stir(x, y, dx, dy) {
+    const length = Math.hypot(dx, dy), steps = Math.ceil(length / 5);
+    const stepTime = length / steps / (rectHeight * .54);
+    const rx = 256 * Math.max(6, rectHeight * .013) / rectWidth;
+    const ry = rx * cachedAspect / 2;
+    for (let i = 1; i <= steps; i++) {
+      const u = (x + dx * i / steps - rectLeft) / rectWidth;
+      const v = 1 - (y + dy * i / steps - rectTop) / rectHeight;
+      if (v > cachedHorizonY - .025) continue;
+      // Intersect the camera ray with sea level to exclude dry sand and headlands.
+      const slope = (2 * v - 1) / focalY;
+      const depth = -eyeVec[1] / (slope * cosPitch + sinPitch);
+      const wx = (2 * u - 1) * depth * cachedAspect / focalY;
+      const wz = eyeVec[2] + depth * (slope * sinPitch - cosPitch);
+      if (wz > shoreline(wx) + 2 || (wz > -12 && Math.abs(wx) > 11 * cachedFramingUniform)) continue;
+      const cx = u * 256, cy = v * 128;
+      for (let row = Math.max(0, Math.floor(cy - ry)); row < Math.min(128, cy + ry); row++) {
+        for (let col = Math.max(0, Math.floor(cx - rx)); col < Math.min(256, cx + rx); col++) {
+          const d = ((col - cx) / rx) ** 2 + ((row - cy) / ry) ** 2;
+          if (d < 1) trail[row * 256 + col] = Math.max(trail[row * 256 + col], elapsed - d * 2.5);
+        }
+      }
+      trailDirty = true;
+      lastTrail = elapsed;
+      drawingTime = Math.min(.08, drawingTime + stepTime);
+    }
+  }
   function projectY(x, y, z, out) {
     const cx = vpMat[0] * x + vpMat[4] * y + vpMat[8] * z + vpMat[12];
     const cy = vpMat[1] * x + vpMat[5] * y + vpMat[9] * z + vpMat[13];
@@ -1846,6 +2153,16 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     const dx = e.clientX - previous.x, dy = e.clientY - previous.y, length2 = dx * dx + dy * dy;
     if (!length2)
       return;
+    if (Math.max(e.clientY, previous.y) > moonHit.horizon)
+      stir(previous.x, previous.y, dx, dy);
+    else if (e.pointerType === "touch" && !meteor && Math.max(e.clientY, previous.y) < moonHit.horizon - moonHit.radius) {
+      const length = Math.sqrt(length2);
+      const seconds = Math.max(.008, (e.timeStamp - previous.time) / 1000);
+      if (length > rectHeight * seconds * .95) {
+        shoot((previous.x - rectLeft) / rectWidth, 1 - (previous.y - rectTop) / rectHeight,
+          dx / length * .74 / cachedAspect, -dy / length * .74);
+      }
+    }
     const x = previous.x - moonHit.x, y = previous.y - moonHit.y;
     const radius = moonHit.radius + (e.pointerType === "touch" ? 10 : 2);
     const b = x * dx + y * dy, disc = b * b - length2 * (x * x + y * y - radius * radius);
@@ -1877,6 +2194,9 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
   function resize() {
     lastPointer = null;
     moonHit = null;
+    trail.fill(0);
+    lastTrail = -10;
+    meteor = null;
     cachedAspect = canvas.width / canvas.height;
     cachedFramingUniform = Math.min(1, cachedAspect / 1.5);
     const portrait = Math.max(0, Math.min(1, (1.2 - cachedAspect) / 0.7));
@@ -1892,16 +2212,19 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     const starScale = 2.5 / (focalY * vh);
     updateBatches(cachedAspect, eyeVec, vp);
     // Upload static camera/viewport uniforms once per resize.
-    for (const mat of [...batches, wash]) {
+    for (const mat of [...batches, wash, motes]) {
       gl.useProgram(mat.shader);
       if (mat.uniforms.vp !== null) gl.uniformMatrix4fv(mat.uniforms.vp, false, vp);
       if (mat.uniforms.eye !== null) gl.uniform3fv(mat.uniforms.eye, eyeVec);
       if (mat.uniforms.framing !== null) gl.uniform1f(mat.uniforms.framing, cachedFramingUniform);
       if (mat.uniforms.starScale !== null) gl.uniform1f(mat.uniforms.starScale, starScale);
+      if (mat.uniforms.horizon !== null) gl.uniform1f(mat.uniforms.horizon, cachedHorizonY);
       if (mat.uniforms.obstacles !== null) gl.uniform1i(mat.uniforms.obstacles, 0);
     }
     gl.useProgram(waveProgram);
     gl.uniform3fv(waveUniforms.eye, eyeVec);
+    gl.uniformMatrix4fv(waveUniforms.vp, false, vp);
+    gl.uniform1i(waveUniforms.plankton, 3);
     gl.useProgram(sky);
     gl.uniform1f(skyUniforms.aspect, cachedAspect);
     gl.uniform1f(skyUniforms.horizon, cachedHorizonY);
@@ -1953,10 +2276,9 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     const mz = -700;
     const moonChanged = mx !== cachedMoonX || my !== cachedMoonY || mz !== cachedMoonZ;
     moonPosVec[0] = mx; moonPosVec[1] = my; moonPosVec[2] = mz;
-    let moonVisibility = 0;
+    const moonHeight = Math.max(-1, Math.min(1, (my - eyeVec[1] * (1 - 1 / 2.9)) / 52));
+    const moonVisibility = (Math.acos(-moonHeight) + moonHeight * Math.sqrt(1 - moonHeight * moonHeight)) / Math.PI;
     if (moonChanged || !moonHit) {
-      const moonHeight = Math.max(-1, Math.min(1, (my - eyeVec[1] * (1 - 1 / 2.9)) / 52));
-      moonVisibility = (Math.acos(-moonHeight) + moonHeight * Math.sqrt(1 - moonHeight * moonHeight)) / Math.PI;
       projectY(mx, my, mz, moonScreenVec);
       projectY(mx, my + 52, mz, tmpProj);
       const radius = (tmpProj[1] - moonScreenVec[1]) * rectHeight;
@@ -1971,7 +2293,29 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     }
     gl.useProgram(waveProgram);
     gl.bindVertexArray(waveVAO);
+    updateSky();
+    // Cap progress by time as well as distance, so one fast swipe can't trigger a bloom.
+    if (elapsed - burstStart >= 7.2) {
+      charge += Math.min(dt, drawingTime) / 5;
+      if (elapsed - lastTrail > .32) charge = Math.max(0, charge - dt * .23);
+      if (charge >= 1) {
+        burstStart = elapsed;
+        charge = 0;
+      }
+    }
+    drawingTime = Math.max(0, drawingTime - dt);
+    const rise = elapsed - burstStart;
+    const bloom = rise < 7.2 ? Math.exp(-rise * 1.3) * (1 + 6 * rise) : charge * charge;
+    gl.uniform1f(waveUniforms.bloom, bloom);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, plankton);
+    if (trailDirty) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 128, gl.RED, gl.FLOAT, trail);
+      trailDirty = false;
+    }
+    gl.uniform1f(waveUniforms.lastTrail, lastTrail);
     gl.uniform1f(waveUniforms.time, elapsed);
+    gl.uniform1f(waveUniforms.moonVisibility, moonVisibility);
     gl.uniform3fv(waveUniforms.moonPosition, moonPosVec);
     gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, waveFeedback);
     gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, waveState);
@@ -1996,11 +2340,6 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
       drawBatch(batches[0], moonVisibility);
       drawBatch(batches[2], moonVisibility);
       drawBatch(batches[3], moonVisibility);
-      drawBatch(batches[4], moonVisibility);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE);
-      drawBatch(batches[5], moonVisibility);
-      gl.disable(gl.BLEND);
       cachedMoonX = mx; cachedMoonY = my; cachedMoonZ = mz;
     }
     // Restore static color + depth directly into the default framebuffer in one pass.
@@ -2009,6 +2348,7 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     gl.depthFunc(gl.ALWAYS);
     gl.depthMask(true);
     gl.useProgram(restoreProgram);
+    gl.uniform1f(restoreBloom, bloom);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, staticTarget.color);
     gl.activeTexture(gl.TEXTURE2);
@@ -2017,9 +2357,34 @@ function createBeachScene({ gl, canvas, compilePrograms, buffer, attribute, cube
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.depthFunc(gl.LESS);
     gl.activeTexture(gl.TEXTURE0);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE);
+    drawBatch(batches[4], moonVisibility);
+    const stars = batches[5];
+    gl.useProgram(stars.shader);
+    gl.uniform1f(stars.uniforms.meteorAge, -1);
+    drawBatch(stars, moonVisibility);
+    if (meteor) {
+      gl.uniform4f(stars.uniforms.meteor, meteor.x, meteor.y, meteor.vx, meteor.vy);
+      gl.uniform1f(stars.uniforms.meteorAge, elapsed - meteor.start);
+      drawBatch(stars, moonVisibility, Math.min(40, stars.count));
+    }
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
     drawBatch(batches[1], moonVisibility, batches[1].count - wash.count);
     drawBatch(wash, moonVisibility);
     drawBatch(batches[6], moonVisibility);
+    if (rise < 7.2) {
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      gl.useProgram(motes.shader);
+      gl.uniform2f(motes.uniforms.burst, rise, Math.floor(burstStart));
+      drawBatch(motes, moonVisibility, Math.round(950 * cachedAspect) * 2);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+    }
   }
   return {
     resize,
