@@ -4,3 +4,5 @@
 /.env.*
 /.dev.vars
 /.dev.vars.*
+.agents/hooks.json
+.amp/plugins/entire.ts
