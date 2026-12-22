@@ -1,4 +1,6 @@
 // Native WebGL 2 voxel scenes. Shared controls and rendering lifecycle follow below.
+import { createChristmasScene } from "./christmas.js";
+
 function createSpaceScene({ gl, canvas, compilePrograms, buffer, attribute, cubeBuffer, cubeIndexBuffer, cubeIndices, multiply }) {
   // Rendering and simulation use the same path so strokes hit the visible stream.
   const streamPath = `
@@ -2497,13 +2499,16 @@ function start(gl) {
   const motion = matchMedia("(prefers-reduced-motion: reduce)");
   const staticBackground = document.querySelector("#static-background");
   const choices = document.querySelectorAll('input[name="scene"]');
-  let backgroundPreference = null, selected = "space";
+  const today = new Date();
+  const date = (today.getMonth() + 1) * 100 + today.getDate();
+  let backgroundPreference = null, selected = date >= 1222 || date <= 115 ? "christmas" : "space";
   try {
     const saved = localStorage.getItem("static-background");
     if (saved === "true" || saved === "false")
       backgroundPreference = saved === "true";
-    if (localStorage.getItem("background-scene") === "beach")
-      selected = "beach";
+    const savedScene = localStorage.getItem("background-scene");
+    if (Array.from(choices).some(input => input.value === savedScene))
+      selected = savedScene;
   } catch {}
   staticBackground.checked = backgroundPreference ?? motion.matches;
   let paused = staticBackground.checked, frame = null, previous = null, nextRender = 0, resizeFrame = null;
@@ -2553,13 +2558,14 @@ function start(gl) {
     // Build lazily and reuse resources; switches never add another animation loop.
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
-    scene = scenes[value] ??= value === "beach" ? createBeachScene(beachShared) : createSpaceScene(spaceShared);
+    scene = scenes[value] ??= value === "christmas" ? createChristmasScene(spaceShared) :
+      value === "beach" ? createBeachScene(beachShared) : createSpaceScene(spaceShared);
     document.documentElement.dataset.scene = value;
     choices.forEach((input) => {
       input.checked = input.value === value;
     });
     const beach = value === "beach";
-    canvas.setAttribute("aria-label", beach ? "A moonlit voxel beach with breaking waves. Move your pointer or swipe across the moon to bob it. Press Space to pause." : "A golden voxel star feeding a black hole's rotating accretion disk, with faint voxel galaxies and nebulae in the distance. Move your pointer or swipe to disturb the stream. Press Space to pause.");
+    canvas.setAttribute("aria-label", value === "christmas" ? "A glowing Christmas tree above a snowy village. Move through the snow or brush the branches for five seconds to invite the gnomes to dance. Press Space to pause." : beach ? "A moonlit voxel beach with breaking waves. Move your pointer or swipe across the moon to bob it. Press Space to pause." : "A golden voxel star feeding a black hole's rotating accretion disk, with faint voxel galaxies and nebulae in the distance. Move your pointer or swipe to disturb the stream. Press Space to pause.");
     document.querySelector('meta[name="theme-color"]').content = beach ? "#050a14" : "#030305";
     resize();
   }
