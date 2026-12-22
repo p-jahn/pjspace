@@ -2501,14 +2501,20 @@ function start(gl) {
   const choices = document.querySelectorAll('input[name="scene"]');
   const today = new Date();
   const date = (today.getMonth() + 1) * 100 + today.getDate();
-  let backgroundPreference = null, selected = date >= 1222 || date <= 115 ? "christmas" : "space";
+  const christmasSeason = date >= 1222 || date <= 115;
+  let backgroundPreference = null, selected = christmasSeason ? "christmas" : "space";
   try {
     const saved = localStorage.getItem("static-background");
     if (saved === "true" || saved === "false")
       backgroundPreference = saved === "true";
     const savedScene = localStorage.getItem("background-scene");
-    if (Array.from(choices).some(input => input.value === savedScene))
+    if (christmasSeason && localStorage.getItem("seen-christmas-scene") !== "1") {
+      localStorage.setItem("seen-christmas-scene", "1");
+      localStorage.removeItem("background-scene");
+      selected = "christmas";
+    } else if (Array.from(choices).some(input => input.value === savedScene)) {
       selected = savedScene;
+    }
   } catch {}
   staticBackground.checked = backgroundPreference ?? motion.matches;
   let paused = staticBackground.checked, frame = null, previous = null, nextRender = 0, resizeFrame = null;
