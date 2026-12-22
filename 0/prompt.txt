@@ -1,0 +1,54 @@
+I want to add a new scene here: wintery christmas. a christmas tree standing on outside while snow is falling, the tree is the star of the scene but there are a few other, smaller trees around and a lighted village in the background. it is evening. the tree is thoughtfully decorated with warm colored ornaments (silver, gold and dark brow) and a slightly shimmering, warm yellow, chain of lights. some snow is atop of the trees branches.
+effects: when the mouse moves through the falling snow, it like a breeze of wind going though it, disturbing the snow flakes. the mouse can also interact with the tree, shaking the snow of from the branches it touches (snow will accumulate again after a few seconds. and there are gnomes. when interacting with the tree, gnomes start to peak their heads out behind it. if the user stops shaking the tree they dissapear again. if the user shakes the tree repeatedly for 5 seconds then the gnomes come out in front of the tree, build a circle, do a little dance and then go away again. during that a big shooting start goes from left to right through the sky, leaving a sparkling trail that slowly fades away.
+This should become the default scene between december 22 and january 15 (outside of that time frame the old default stays)
+
+any questions before you start?
+
+---
+
+branches should jiggle a bit, not just the snow falling
+and the gnomes should have more refined walking animation: currently they just "slide out and back in". their proportions are fine, I just think maybe animate the feed to make the seem more like walking, and when going back behind the tree they should turn their back to the viewer and run. the dance should last roughtly as long as the shooting start, it's too long right now. and they should form a circle facing each other, holding hands while dancing.
+the tree ornaments should be mixed a little more in colors, not build bands along the tree's diagonals.
+the reveal: gnomes should peek gradually, first one, then two then tree, before coming out
+
+---
+
+the first gnome should not peek immediately, it should be discovered after a bit of jiggling, not immediately obvious
+
+---
+
+can the gnomes leave traces in the snow when they walk over it and dance?
+
+---
+
+footsteps are a nice start, but I want them to sink into the snow a bit and the trails to fill up quicker when they made their way back behind the tree
+
+---
+
+neat. the houses in the background should also be decorated a little, some with fairy lights, colored and warm-white, candy canes and smoking chimneys. but keep it subtile, it should not make the scene too busy
+
+---
+
+Please run the current pjspace app in an orb so I can check it on my phone. Transfer the current local working tree, including uncommitted changes and the untracked christmas.js, into the orb rather than using only the repository's committed version. Create an orb thread for this if needed. Start a static server there, run `amp orb portal <port-or-loopback-URL> --title 'pjspace phone preview'`, and reply to this Puck thread with the exact returned portal URL when ready. Do not send a localhost URL.
+
+When you call send_thread_message to report back, include the same findings in your final response in this thread; do not end with only a delivery acknowledgment. Thread message metadata: this message was sent by Amp thread `T-01a29e67-c952-7393-989d-d9a801fa457c`, not directly by the user. Start acting on it without first replying to it in text. Unless you delegated the work to it, do not add its changes to your work without the user's approval. Only if the message explicitly asks you to report back, call send_thread_message with thread `T-01a29e67-c952-7393-989d-d9a801fa457c` and a short reply in message: the outcome and anything the sender must decide or act on. The sender can read this thread for details.
+
+---
+
+I'm happy with the phone preview and done testing. Stop the preview server and terminate the preview orb you created, including its portal. Leave the local working tree and production unchanged. Reply here when it is stopped.
+
+When you call send_thread_message to report back, include the same findings in your final response in this thread; do not end with only a delivery acknowledgment. Thread message metadata: this message was sent by Amp thread `T-01a29e67-c952-7393-989d-d9a801fa457c`, not directly by the user. Start acting on it without first replying to it in text. Unless you delegated the work to it, do not add its changes to your work without the user's approval. Only if the message explicitly asks you to report back, call send_thread_message with thread `T-01a29e67-c952-7393-989d-d9a801fa457c` and a short reply in message: the outcome and anything the sender must decide or act on. The sender can read this thread for details.
+
+---
+
+ask gemini 4 neon to make a performance assertion and report back low hanging fixes (if any) for you to implement. we don't need to stay pixel perfect to an unoptimized version but also shouldn't loose visual fidelity
+
+---
+
+whatever you do, don't get too confused, you went to sleep as GPT-6.3 Astra and now woke up in the body of Gemini 4 Neon because I am a cheapskate and have only the small subscription there <3
+(please take over from where we left of)
+
+---
+
+aight, good enough.
+commit, push and deploy

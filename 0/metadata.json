@@ -1,0 +1,44 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MAF8GJRME5P82WTGNRE6WAFB",
+  "session_id": "T-01a29e3d-9695-703a-8dae-285b8e12caed",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-22T16:14:25.1701739Z",
+  "branch": "main",
+  "checkpoints_count": 10,
+  "save_step_count": 10,
+  "files_touched": [
+    ".assetsignore",
+    "christmas.js",
+    "index.html",
+    "scene.js"
+  ],
+  "agent": "Amp",
+  "model": "gemini-4-neon",
+  "turn_id": "a5de823e4e19",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 0,
+    "cache_creation_tokens": 774870,
+    "cache_read_tokens": 28046717,
+    "output_tokens": 69650,
+    "api_call_count": 186
+  },
+  "redaction": {
+    "replacements": 50,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 50,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 10
+  }
+}
