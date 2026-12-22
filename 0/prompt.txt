@@ -1,0 +1,5 @@
+just realized a thing: visitors that were here before may have stored a scene from before and never realize that there is a new one. we should add a marker for people vising the first time after the scene was added so  we can ignore the stored last scene and switch to the winter scene instead. if they like to switch to something else after, then it is fine, but they should see the new one at least once on the first visit
+
+---
+
+Commit, push and deploy this change
